@@ -34,7 +34,7 @@ pub(crate) fn grant_app(id:usize){state().rights[id]=APP|GUI;}
 pub(crate) fn revoke(id:usize){state().rights[id]=0;}
 pub(crate) fn authorize(id:usize,number:u64)->bool{
     let rights=state().rights[id];
-    let allowed=match number{0|2..=8|15=>true,1=>rights&LOG!=0,9..=12=>rights&(FILE|APP)!=0,13|14=>rights&IPC!=0,16..=19|25=>rights&APP!=0,20..=24=>rights&GUI!=0,_=>false};
+    let allowed=match number{0|2..=8|15=>true,1=>rights&LOG!=0,9..=12=>rights&(FILE|APP)!=0,13|14=>rights&IPC!=0,16..=19|25..=27=>rights&APP!=0,20..=24=>rights&GUI!=0,_=>false};
     if !allowed{record(id,number,1);}allowed
 }
 pub(crate) fn file_path(id:usize,path:&[u8],flags:u64)->bool{
