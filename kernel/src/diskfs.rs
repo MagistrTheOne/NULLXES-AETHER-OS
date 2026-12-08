@@ -47,7 +47,7 @@ fn parse(start:u64,end:u64)->Result<Volume,&'static str>{
 fn gpt(cap:u64)->Result<Volume,&'static str>{
     let h=read(1)?;if &h[..8]!=b"EFI PART"||u32at(&h,8)!=0x10000{return Err("GPT signature/version");}
     let n=u32at(&h,12)as usize;if !(92..=512).contains(&n)||u64at(&h,24)!=1{return Err("GPT header");}
-    let mut copy=h;copy[16..20].fill(0);if !crc(u32::MAX,&copy[..n])!=u32at(&h,16){return Err("GPT header CRC");}
+    let mut copy=h;copy[16..20].fill(0);if (!crc(u32::MAX,&copy[..n]))!=u32at(&h,16){return Err("GPT header CRC");}
     let first=u64at(&h,40);let last=u64at(&h,48);let table=u64at(&h,72);let count=u32at(&h,80)as usize;
     if first<2||first>last||last>=cap||u64at(&h,32)>=cap||count==0||count>128||u32at(&h,84)!=128||
         table<2||table.checked_add((count*128).div_ceil(512)as u64).is_none_or(|x|x>first){return Err("GPT bounds");}
@@ -61,7 +61,7 @@ fn gpt(cap:u64)->Result<Volume,&'static str>{
             candidates[used]=(a,z+1);used+=1;
         }
     }
-    if !crcval!=u32at(&h,88){return Err("GPT entry CRC");}
+    if (!crcval)!=u32at(&h,88){return Err("GPT entry CRC");}
     for &(a,z) in &candidates[..used]{if let Ok(v)=parse(a,z){debug::write(b"AETHER GPT PARTITION ONLINE\n");return Ok(v);}}
     Err("GPT FAT partition absent")
 }
@@ -88,7 +88,7 @@ pub(crate) fn initialize(){
     }
 }
 impl Volume{
-    fn valid(self,c:u32)->bool{c>=2&&c<self.clusters+2}
+    fn valid(self,c:u32)->bool{c>=2&&c<self.clusters+2&&c<(if self.fat32{0x0fff_fff0}else{0xfff0})}
     fn sector(self,c:u32)->Result<u64,&'static str>{
         if !self.valid(c){return Err("FAT cluster range");}
         let s=self.data+u64::from(c-2)*u64::from(self.spc);
@@ -106,8 +106,12 @@ impl Volume{
     fn root(self)->File{File{cluster:self.root_cluster,size:0,dir:true}}
     fn walk(self,dir:File,mut visit:impl FnMut(Entry)->bool)->Result<(),&'static str>{
         if !dir.dir{return Err("not directory");}
-        let mut cluster=dir.cluster;let mut walked=0;let mut sectors=0;
+        let mut cluster=dir.cluster;let mut walked=0usize;let mut sectors=0;let mut seen=[0u32;MAX_CHAIN as usize];
         loop{
+            if cluster!=0{
+                if walked>=seen.len()||seen[..walked].contains(&cluster){return Err("FAT cyclic directory");}
+                seen[walked]=cluster;
+            }
             let (start,count)=if cluster==0&&!self.fat32{(self.root,self.root_sectors)}else{(self.sector(cluster)?,u64::from(self.spc))};
             for s in start..start+count{
                 sectors+=1;if sectors>1024{return Err("FAT directory sector limit");}
@@ -127,7 +131,7 @@ impl Volume{
                 }
             }
             if cluster==0{return Ok(());}
-            walked+=1;if walked>=MAX_CHAIN.min(self.clusters){return Err("FAT directory chain limit");}
+            walked+=1;if walked>=MAX_CHAIN.min(self.clusters) as usize{return Err("FAT directory chain limit");}
             match self.next(cluster)?{Some(c)=>cluster=c,None=>return Ok(())}
         }
     }
