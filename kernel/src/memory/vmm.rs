@@ -183,6 +183,7 @@ pub(crate) struct AddressSpace {
     tables: [u64; 4],
     kernel_root: u64,
     leaves: [u64; 512],
+    dynamic: [bool;512],
 }
 impl AddressSpace {
     pub(crate) fn root(&self) -> u64 { self.root }
@@ -241,7 +242,7 @@ impl Mapper {
             Self::write(tables[1], slot(crate::user::USER_BASE, 30), tables[2] | P | RW | 4);
             Self::write(tables[2], slot(crate::user::USER_BASE, 21), tables[3] | P | RW | 4);
         }
-        Ok(AddressSpace { root: tables[0], tables, kernel_root: self.root, leaves: [0; 512] })
+        Ok(AddressSpace { root: tables[0], tables, kernel_root: self.root, leaves: [0; 512], dynamic:[false;512] })
     }
     fn release_table(&mut self, pa: u64) {
         let n = ((pa - self.root) / PAGE) as usize;
@@ -294,4 +295,54 @@ impl Mapper {
         Ok(())
     }
     pub(crate) fn arena_used(&self) -> usize { self.used.iter().filter(|&&v| v).count() }
+}
+
+
+impl AddressSpace{
+    fn active(&self)->bool{
+        (unsafe{read_cr3()}&ADDR)==self.root&&crate::cpu::instructions::read_rflags()&0x200==0
+    }
+    /// Reserve at most 128 anonymous pages per process in the upper portion
+    /// of the existing 2 MiB user region. Do not touch ELF or stack mappings.
+    pub(crate) fn mmap(&mut self,bytes:u64)->Result<u64,i64>{
+        if !self.active(){return Err(-13);}
+        if bytes==0||bytes>128*PAGE{return Err(-22);}
+        let n=bytes.div_ceil(PAGE)as usize;
+        if self.dynamic.iter().filter(|&&b|b).count()+n>128{return Err(-12);}
+        let first=(256..=480-n).find(|&i|self.leaves[i..i+n].iter().all(|&p|p==0)).ok_or(-12i64)?;
+        for i in first..first+n{
+            let Some(pa)=memory::allocate_frame()else{
+                self.release_dynamic(first,i-first);
+                return Err(-12);
+            };
+            let va=crate::user::USER_BASE+i as u64*PAGE;
+            unsafe{
+                Mapper::write(self.tables[3],i,pa|P|RW|4|NX);
+                asm!("invlpg [{}]",in(reg)va,options(nostack,preserves_flags));
+                crate::usercopy::zero_raw(va as *mut u8,PAGE as usize);
+            }
+            self.leaves[i]=pa;self.dynamic[i]=true;
+        }
+        Ok(crate::user::USER_BASE+first as u64*PAGE)
+    }
+    fn release_dynamic(&mut self,first:usize,n:usize){
+        for i in first..first+n{
+            let va=crate::user::USER_BASE+i as u64*PAGE;
+            unsafe{
+                // Wipe before returning ownership to the frame allocator.
+                crate::usercopy::zero_raw(va as *mut u8,PAGE as usize);
+                Mapper::write(self.tables[3],i,0);
+                asm!("invlpg [{}]",in(reg)va,options(nostack,preserves_flags));
+            }
+            memory::free_frame(self.leaves[i]).expect("dynamic frame ownership");
+            self.leaves[i]=0;self.dynamic[i]=false;
+        }
+    }
+    pub(crate) fn munmap(&mut self,va:u64,bytes:u64)->Result<u64,i64>{
+        if !self.active(){return Err(-13);}
+        if va&4095!=0||bytes==0||bytes>128*PAGE||va<crate::user::USER_BASE{return Err(-22);}
+        let first=((va-crate::user::USER_BASE)/PAGE)as usize;let n=bytes.div_ceil(PAGE)as usize;
+        if first<256||first.checked_add(n).is_none_or(|end|end>480)||!self.dynamic[first..first+n].iter().all(|&b|b){return Err(-22);}
+        self.release_dynamic(first,n);Ok(0)
+    }
 }
