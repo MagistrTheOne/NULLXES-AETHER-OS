@@ -1,24 +1,40 @@
-//! Kernel-owned software compositor; bounded layers, dirty-region scanout,
-//! focus, z-order and pointer dragging. No untrusted surface access yet.
-use core::cell::UnsafeCell;
-use crate::{debug,graphics::{self,Display,Rect},input::Event};
-const GOLD:u32=0xd4af37;
+//! Composer 2.5. Native trusted kernel shell, bounded widgets and VFS viewer.
+//! No web runtime, heap allocations, user surfaces or privileged command execution.
+use core::{cell::UnsafeCell,fmt::{self,Write}};
+use crate::{debug,graphics::{self,Display,Rect},input::Event,io::DesktopEntry};
+const GOLD:u32=0xd4af37;const LIGHT:u32=0xf5d78c;const TEXT:u32=0xd9dde4;const MUTED:u32=0xa0a0a6;
 const BG:u32=0x0b0b0d;
-#[derive(Clone,Copy)]
-struct Window {r:Rect,title:&'static [u8],lines:[&'static [u8];3]}
 const EMPTY:Rect=Rect{x:0,y:0,w:0,h:0};
-struct Scene { windows:[Window;2],x:i32,y:i32,buttons:u8,drag:bool,online:bool,first_input:bool,net:crate::net::Status,net_open:bool,wifi:[u8;32],wifi_len:usize }
-struct Global(UnsafeCell<Scene>);
-unsafe impl Sync for Global{}
+const MOUNTS:[&[u8];4]=[b"/",b"/bin",b"/tmp",b"/ipc"];
+#[derive(Clone,Copy)]
+struct Window{r:Rect,restore:Rect,kind:u8,visible:bool,maximized:bool}
+const fn window(kind:u8)->Window{Window{r:EMPTY,restore:EMPTY,kind,visible:true,maximized:false}}
+#[derive(Clone,Copy)]
+struct Line{bytes:[u8;96],len:usize}
+impl Line{
+    const EMPTY:Self=Self{bytes:[0;96],len:0};
+    fn from(b:&[u8])->Self{let mut a=Self::EMPTY;let n=b.len().min(96);for (i,&v) in b[..n].iter().enumerate(){a.bytes[i]=if (32..=126).contains(&v){v}else{b'.'};}a.len=n;a}
+    fn bytes(&self)->&[u8]{&self.bytes[..self.len]}
+}
+impl Write for Line{
+    fn write_str(&mut self,s:&str)->fmt::Result{let n=s.len().min(96-self.len);self.bytes[self.len..self.len+n].copy_from_slice(&s.as_bytes()[..n]);self.len+=n;Ok(())}
+}
+struct Scene{
+    windows:[Window;3],x:i32,y:i32,buttons:u8,drag:bool,online:bool,first_input:bool,
+    net:crate::net::Status,net_open:bool,wifi:[u8;32],wifi_len:usize,
+    mount:usize,entries:[DesktopEntry;16],count:usize,selected:usize,preview:Line,
+    lines:[Line;12],line_count:usize,command:[u8;64],command_len:usize,
+    last_refresh:u64,free:u64,ticks:u64,
+}
+struct Global(UnsafeCell<Scene>);unsafe impl Sync for Global{}
 static SCENE:Global=Global(UnsafeCell::new(Scene{
-    windows:[Window{r:EMPTY,title:b"SYSTEM",lines:[b"AETHER KERNEL",b"RING 3 / VFS / IPC",b"SECURITY POLICY ACTIVE"]},
-        Window{r:EMPTY,title:b"WORKSPACE",lines:[b"NULLXES GROUP",b"DRAG TITLE TO MOVE",b"TAB TO SWITCH FOCUS"]}],
-    x:0,y:0,buttons:0,drag:false,online:false,first_input:false,net:crate::net::Status{level:0,dns_failed:false},net_open:false,wifi:[0;32],wifi_len:0,
+    windows:[window(0),window(1),window(2)],x:0,y:0,buttons:0,drag:false,online:false,first_input:false,
+    net:crate::net::Status{level:0,dns_failed:false},net_open:false,wifi:[0;32],wifi_len:0,
+    mount:0,entries:[DesktopEntry::EMPTY;16],count:0,selected:usize::MAX,preview:Line::EMPTY,
+    lines:[Line::EMPTY;12],line_count:0,command:[0;64],command_len:0,last_refresh:0,free:0,ticks:0,
 }));
 fn rect(x:i32,y:i32,w:i32,h:i32)->Rect{Rect{x,y,w,h}}
-fn cursor(s:&Scene)->Rect{rect(s.x,s.y,16,20)}
-// Optional QEMU fw_cfg boot metadata, not a radio driver or credential store.
-// Fixed ASCII label only. All reads bounded; absent fw_cfg is harmless.
+fn cursor(s:&Scene)->Rect{rect(s.x,s.y,20,24)}
 fn host_wifi()->([u8;32],usize){
     use crate::drivers::{inb,outw};
     fn read32()->u32{let mut b=[0;4];for v in &mut b{*v=crate::drivers::inb(0x511);}u32::from_be_bytes(b)}
@@ -47,152 +63,275 @@ fn host_wifi()->([u8;32],usize){
     }
     ([0;32],0)
 }
-fn net_area(d:Display)->Rect{rect(d.width-142,0,142,48)}
-fn popup(d:Display)->Rect{rect((d.width-372).max(4),52,(d.width-8).min(368),174)}
-fn dock(d:Display)->Rect{rect(d.width/2-84,d.height-58,168,50)}
-fn dock_button(d:Display,i:i32)->Rect{let r=dock(d);rect(r.x+7+i*53,r.y+5,48,40)}
-fn net_label(s:&Scene)->&'static [u8]{
-    match s.net.level{0=>b"OFFLINE",1=>b"LINK",2=>b"ARP",3=>b"DHCP",4=>b"LAN",_=>b"DNS OK"}
+
+fn blend(a:u32,b:u32,t:u32)->u32{
+    let mix=|shift:u32|((((a>>shift)&255)*(256-t)+((b>>shift)&255)*t)>>8)<<shift;
+    mix(16)|mix(8)|mix(0)
 }
-fn net_color(s:&Scene)->u32{
-    match s.net.level{0=>0xe16b6b,1..=3=>GOLD,4 if s.net.dns_failed=>0xd9a64c,4=>0x8aaec8,_=>0x6bc78a}
-}
-fn bevel(d:Display,r:Rect,clip:Rect,active:bool){
-    d.fill(r,clip,if active{GOLD}else{0x3d3a34});
-    d.fill(rect(r.x+1,r.y+1,r.w-2,r.h-2),clip,0x1f1f24);
-    d.fill(rect(r.x+2,r.y+2,r.w-4,2),clip,if active{0xf5d78c}else{0x53535b});
-    d.fill(rect(r.x+2,r.y+r.h-4,r.w-4,2),clip,0x0b0b0d);
-}
-fn network_icon(d:Display,x:i32,y:i32,color:u32,clip:Rect){
-    // Wired Ethernet symbol: no fabricated Wi-Fi RSSI.
-    d.fill(rect(x,y,22,14),clip,color);
-    d.fill(rect(x+2,y+2,18,10),clip,0x141418);
-    d.fill(rect(x+9,y+14,4,5),clip,color);
-    d.fill(rect(x+4,y+19,14,2),clip,color);
-    for i in 0..3{d.fill(rect(x+4+i*6,y+5,3,4),clip,color);}
-}
-fn chrome(s:&Scene,d:Display,clip:Rect){
-    let r=net_area(d);
-    d.fill(rect(r.x,0,1,48),clip,0x38352c);
-    network_icon(d,r.x+9,12,net_color(s),clip);
-    d.text(r.x+38,16,net_label(s),2,net_color(s),clip);
-    let dr=dock(d);
-    bevel(d,dr,clip,false);
-    for i in 0..3{
-        let b=dock_button(d,i);bevel(d,b,clip,i==2&&s.net_open);
-        let x=b.x+13;let y=b.y+10;
-        if i==0{
-            // Gold monitor, raised top edge and darker lower face.
-            d.fill(rect(x,y,22,15),clip,0x98712d);
-            d.fill(rect(x+1,y+1,20,11),clip,0xf5d78c);
-            d.fill(rect(x+3,y+3,16,7),clip,0x28231b);
-            d.fill(rect(x+9,y+15,4,5),clip,GOLD);
-            d.fill(rect(x+4,y+20,14,2),clip,GOLD);
-        }else if i==1{
-            d.fill(rect(x+1,y,10,5),clip,0xf5d78c);
-            d.fill(rect(x,y+4,24,17),clip,0x98712d);
-            d.fill(rect(x+1,y+5,22,13),clip,GOLD);
-            d.fill(rect(x+2,y+6,20,2),clip,0xf5d78c);
-        }else{network_icon(d,x,y,net_color(s),clip);}
+// Rounded scanlines, integer-only gradient. No floating point in kernel.
+fn rounded(d:Display,r:Rect,clip:Rect,radius:i32,top:u32,bottom:u32){
+    if r.w<=0||r.h<=0{return;}
+    let rad=radius.max(0).min(r.w/2).min(r.h/2);let area=r.intersect(clip).intersect(d.bounds());
+    for y in area.y..area.y+area.h{
+        let rel=y-r.y;let edge=rel.min(r.h-1-rel);let mut inset=0;
+        if edge<rad{let dy=rad-1-edge;while inset<rad&&(rad-1-inset)*(rad-1-inset)+dy*dy>rad*rad{inset+=1;}}
+        let color=blend(top,bottom,(rel as u32*256/r.h as u32).min(256));
+        d.fill(rect(r.x+inset,y,r.w-2*inset,1),clip,color);
     }
+}
+fn panel(d:Display,r:Rect,clip:Rect,active:bool){
+    rounded(d,rect(r.x+4,r.y+6,r.w,r.h),clip,12,0x080809,0x080809);
+    rounded(d,r,clip,11,if active{LIGHT}else{0x51515a},if active{0x776021}else{0x2a2a2f});
+    rounded(d,rect(r.x+1,r.y+1,r.w-2,r.h-2),clip,10,0x202027,0x141418);
+}
+fn button(d:Display,r:Rect,clip:Rect,active:bool){
+    rounded(d,r,clip,8,if active{0x9e7f35}else{0x393940},0x111113);
+    rounded(d,rect(r.x+1,r.y+1,r.w-2,r.h-2),clip,7,if active{0x504222}else{0x2b2b31},0x17171b);
+}
+fn icon(d:Display,k:u8,x:i32,y:i32,clip:Rect,color:u32){
+    match k{
+        0=>{rounded(d,rect(x,y,30,23),clip,4,LIGHT,0x806020);rounded(d,rect(x+3,y+3,24,15),clip,2,0x353840,0x15151a);d.fill(rect(x+12,y+23,6,5),clip,GOLD);d.fill(rect(x+6,y+28,18,2),clip,LIGHT);}
+        1=>{rounded(d,rect(x+1,y+2,15,10),clip,3,LIGHT,0xa27e2f);rounded(d,rect(x,y+8,32,24),clip,4,0xc49a43,0x6a4d19);rounded(d,rect(x+2,y+10,28,19),clip,3,LIGHT,0xa67c31);}
+        2=>{rounded(d,rect(x,y+3,32,26),clip,5,LIGHT,0x816124);rounded(d,rect(x+2,y+5,28,22),clip,4,0x24242a,0x09090b);d.text(x+5,y+10,b">_",2,LIGHT,clip);}
+        3=>{rounded(d,rect(x,y+4,30,22),clip,4,color,0x4b4534);rounded(d,rect(x+2,y+6,26,17),clip,3,0x25252b,0x101013);for i in 0..3{d.fill(rect(x+5+i*7,y+10,4,7),clip,color);}d.fill(rect(x+12,y+26,6,4),clip,color);}
+        _=>{rounded(d,rect(x+5,y,22,30),clip,3,0xf0e0b5,0x937746);d.fill(rect(x+9,y+9,14,2),clip,0x786438);d.fill(rect(x+9,y+15,14,2),clip,0x786438);}
+    }
+}
+fn net_label(s:&Scene)->&'static[u8]{match s.net.level{0=>b"OFFLINE",1=>b"LINK",2=>b"ARP",3=>b"DHCP",4=>b"LAN",_=>b"DNS OK"}}
+fn net_color(s:&Scene)->u32{match s.net.level{0=>0xe16b6b,1..=3=>GOLD,4 if s.net.dns_failed=>0xd9a64c,4=>0x8aaec8,_=>0x6bc78a}}
+fn net_area(d:Display)->Rect{rect(d.width-152,0,152,48)}
+fn popup(d:Display)->Rect{rect((d.width-430).max(8),58,(d.width-16).min(414),(d.height-76).min(226))}
+fn dock(d:Display)->Rect{rect(d.width/2-130,d.height-76,260,64)}
+fn dock_button(d:Display,i:i32)->Rect{let r=dock(d);rect(r.x+8+i*62,r.y+5,57,54)}
+fn sidebar(d:Display,i:i32)->Rect{rect(10,70+i*62,54,54).intersect(d.bounds())}
+fn title(k:u8)->&'static[u8]{match k{0=>b"System",1=>b"Files",_=>b"Aether Terminal"}}
+fn close_button(r:Rect)->Rect{rect(r.x+r.w-34,r.y+6,26,26)}
+fn max_button(r:Rect)->Rect{rect(r.x+r.w-66,r.y+6,26,26)}
+fn min_button(r:Rect)->Rect{rect(r.x+r.w-98,r.y+6,26,26)}
+fn mount_button(r:Rect,i:usize)->Rect{let width=(r.w-24)/4;rect(r.x+12+i as i32*width,r.y+52,width-5,30)}
+fn file_row(r:Rect,i:usize)->Rect{rect(r.x+12,r.y+92+i as i32*34,r.w-24,30)}
+fn shown_rows(r:Rect)->usize{((r.h-158).max(0)/34)as usize}
+fn active(s:&Scene)->Option<usize>{s.windows.iter().rposition(|w|w.visible)}
+fn push(s:&mut Scene,l:Line){
+    if s.line_count==s.lines.len(){s.lines.rotate_left(1);s.line_count-=1;}
+    s.lines[s.line_count]=l;s.line_count+=1;
+}
+fn say(s:&mut Scene,b:&[u8]){push(s,Line::from(b));}
+fn refresh(s:&mut Scene){
+    s.count=crate::io::desktop_list(s.mount,&mut s.entries);
+    if s.selected>=s.count{s.selected=usize::MAX;s.preview=Line::EMPTY;}
+    s.free=crate::memory::free_count();s.ticks=crate::timer::ticks();
+}
+fn preview(s:&mut Scene,i:usize){
+    if i>=s.count{return;}
+    s.selected=i;let e=s.entries[i];
+    if e.kind!=2{s.preview=Line::from(if e.kind==1{b"ELF executable - read only"}else{b"IPC pipe - not consumed"});return;}
+    let mut path=[0u8;64];path[..5].copy_from_slice(b"/tmp/");path[5..5+e.len].copy_from_slice(&e.name[..e.len]);
+    let mut b=[0u8;96];
+    s.preview=match crate::io::desktop_read(&path[..5+e.len],&mut b){Some(n)=>Line::from(&b[..n]),None=>Line::from(b"Read unavailable")};
+    if s.preview.len==0{s.preview=Line::from(b"Empty file");}
+    debug::write(b"AETHER DESKTOP RAMFS PREVIEW READ\n");
+}
+fn execute(s:&mut Scene){
+    let command=Line::from(&s.command[..s.command_len]);
+    let mut echo=Line::from(b"$ ");let _=echo.write_str(core::str::from_utf8(command.bytes()).unwrap_or(""));push(s,echo);
+    s.command_len=0;refresh(s);
+    let c=command.bytes();
+    if c==b"clear"{s.lines=[Line::EMPTY;12];s.line_count=0;}
+    else if c==b"help"{say(s,b"help  version  uptime  mem  net");say(s,b"ls /bin  ls /tmp  ls /ipc");say(s,b"cat /tmp/shared  clear");}
+    else if c==b"version"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
+    else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
+    else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);}
+    else if c==b"net"{
+        let mut l=Line::from(b"Status: ");let _=l.write_str(core::str::from_utf8(net_label(s)).unwrap_or(""));push(s,l);
+        say(s,if s.net.level>=3{b"IPv4: 10.0.2.15 / E1000E NAT"}else{b"IPv4: not assigned"});
+        say(s,if s.net.dns_failed{b"DNS: failed"}else if s.net.level>=5{b"DNS: A answer"}else{b"DNS: pending"});
+    }
+    else if c==b"ls"||c==b"ls /"{say(s,b"/bin  /tmp  /ipc");}
+    else if let Some(arg)=c.strip_prefix(b"ls "){
+        if let Some(m)=MOUNTS.iter().position(|p|*p==arg){
+            let mut entries=[DesktopEntry::EMPTY;16];let n=crate::io::desktop_list(m,&mut entries);
+            if n==0{say(s,b"(empty)");}
+            for e in &entries[..n]{let mut l=Line::from(&e.name[..e.len]);let _=write!(l,"  {} bytes",e.size);push(s,l);}
+        }else{say(s,b"Mount not found");}
+    }
+    else if let Some(p)=c.strip_prefix(b"cat "){
+        let mut b=[0;96];match crate::io::desktop_read(p,&mut b){Some(n)=>say(s,&b[..n]),None=>say(s,b"RAMFS file not found / access denied")}
+    }
+    else if !c.is_empty(){say(s,b"Unknown command. Type help.");}
+    debug::write(b"AETHER TERMINAL COMMAND EXECUTED\n");
+}
+fn key_ascii(k:u8)->Option<u8>{
+    match k{0x02..=0x0b=>Some(b"1234567890"[(k-2)as usize]),0x10..=0x19=>Some(b"qwertyuiop"[(k-0x10)as usize]),
+        0x1e..=0x26=>Some(b"asdfghjkl"[(k-0x1e)as usize]),0x2c..=0x32=>Some(b"zxcvbnm"[(k-0x2c)as usize]),
+        0x39=>Some(b' '),0x35=>Some(b'/'),0x0c=>Some(b'-'),0x34=>Some(b'.'),_=>None}
+}
+fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
+    let r=w.r;panel(d,r,clip,focused);let inner=clip.intersect(rect(r.x+8,r.y+4,r.w-16,r.h-12));
+    d.text(r.x+14,r.y+13,title(w.kind),2,if focused{LIGHT}else{TEXT},inner);
+    for (b,label) in [(min_button(r),b"-" as &[u8]),(max_button(r),b"[]"),(close_button(r),b"x")]{
+        button(d,b,inner,false);d.text(b.x+7,b.y+7,label,2,TEXT,inner);
+    }
+    d.fill(rect(r.x+8,r.y+40,r.w-16,1),inner,0x3a3835);
+    match w.kind{
+        0=>{
+            let x=r.x+16;let y=r.y+58;
+            d.text(x,y,b"AETHER KERNEL",2,LIGHT,inner);
+            let mut l=Line::EMPTY;let _=write!(l,"Free RAM: {} MiB",s.free/256);d.text(x,y+34,l.bytes(),2,TEXT,inner);
+            let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);d.text(x,y+60,l.bytes(),2,TEXT,inner);
+            d.text(x,y+92,b"Ring 3 / VFS / IPC",2,MUTED,inner);
+            d.text(x,y+118,b"Security policy active",2,0x84c69a,inner);
+            d.text(x,y+150,b"GPU: VirtIO 2D / GOP",2,MUTED,inner);
+        }
+        1=>{
+            for i in 0..4{let b=mount_button(r,i);button(d,b,inner,s.mount==i);d.text(b.x+8,b.y+8,MOUNTS[i],2,if s.mount==i{LIGHT}else{TEXT},inner);}
+            if s.mount==0{
+                for i in 1..4{let b=file_row(r,i-1);button(d,b,inner,false);icon(d,1,b.x+6,b.y-2,inner,GOLD);d.text(b.x+48,b.y+8,MOUNTS[i],2,TEXT,inner);}
+            }else{
+                for i in 0..s.count.min(shown_rows(r)){
+                    let e=s.entries[i];let b=file_row(r,i);button(d,b,inner,s.selected==i);
+                    icon(d,4,b.x+4,b.y,inner,GOLD);d.text(b.x+42,b.y+8,&e.name[..e.len],2,TEXT,inner);
+                    let mut l=Line::EMPTY;let _=write!(l,"{} B",e.size);
+                    if b.w>=330{d.text(b.x+b.w-100,b.y+8,l.bytes(),2,MUTED,inner);}
+                }
+                if s.count==0{d.text(r.x+16,r.y+98,b"No entries",2,MUTED,inner);}
+            }
+            d.fill(rect(r.x+12,r.y+r.h-58,r.w-24,1),inner,0x3a3835);
+            d.text(r.x+14,r.y+r.h-46,b"VFS / read only",2,GOLD,inner);
+            d.text(r.x+14,r.y+r.h-23,s.preview.bytes(),2,TEXT,inner);
+        }
+        _=>{
+            rounded(d,rect(r.x+9,r.y+49,r.w-18,r.h-59),inner,6,0x101013,0x09090b);
+            let rows=((r.h-102).max(0)/20)as usize;
+            let first=s.line_count.saturating_sub(rows);
+            for (i,l) in s.lines[first..s.line_count].iter().enumerate(){d.text(r.x+16,r.y+60+i as i32*20,l.bytes(),2,TEXT,inner);}
+            let y=r.y+r.h-34;d.text(r.x+16,y,b"$",2,LIGHT,inner);d.text(r.x+34,y,&s.command[..s.command_len],2,TEXT,inner);
+            let cx=r.x+34+s.command_len as i32*12;d.fill(rect(cx,y+14,10,2),inner,LIGHT);
+        }
+    }
+}
+fn draw_chrome(s:&Scene,d:Display,clip:Rect){
+    d.fill(rect(0,0,d.width,48),clip,0x141418);d.fill(rect(0,47,d.width,1),clip,0x564721);
+    d.text(18,9,b"NULLXES AETHER OS",2,LIGHT,clip);d.text(18,28,b"Rust OS / Composer 2.5",1,MUTED,clip);
+    let n=net_area(d);icon(d,3,n.x+8,6,clip,net_color(s));d.text(n.x+48,16,net_label(s),2,net_color(s),clip);
+    if d.width>=700{for i in 0..4{let b=sidebar(d,i);button(d,b,clip,i==3&&s.net_open);icon(d,i as u8,b.x+11,b.y+10,clip,net_color(s));}}
+    panel(d,dock(d),clip,false);
+    for i in 0..4{let b=dock_button(d,i);let on=if i==3{s.net_open}else{s.windows.iter().any(|w|w.kind==i as u8&&w.visible)};
+        button(d,b,clip,on);icon(d,i as u8,b.x+13,b.y+9,clip,net_color(s));
+        if on{d.fill(rect(b.x+22,b.y+b.h-5,13,2),clip,GOLD);}
+    }
+    d.text(12,d.height-18,b"NULLXES GROUP",1,MUTED,clip);
     if s.net_open{
-        let r=popup(d);bevel(d,r,clip,true);
-        let x=r.x+10;let y=r.y+12;
-        let inner=clip.intersect(rect(r.x+2,r.y+2,r.w-4,r.h-4));
-        d.text(x,y,b"AETHER NET / DEBUG",2,GOLD,inner);
-        d.text(x,y+26,b"ADAPTER: E1000E / NAT",1,0xd9dde4,inner);
-        d.text(x,y+43,if s.net.level>=3{b"IPV4: 10.0.2.15"}else{b"IPV4: NOT ASSIGNED"},1,0xd9dde4,inner);
-        d.text(x,y+60,if s.net.level>=4{b"GATEWAY: REACHABLE"}else{b"GATEWAY: PENDING"},1,net_color(s),inner);
-        let dns:&[u8]=if s.net.level>=5{b"DNS: EXTERNAL A ANSWER"}else if s.net.dns_failed{b"DNS: FAILED"}else{b"DNS: PENDING"};
-        d.text(x,y+77,dns,1,net_color(s),inner);
-        d.text(x,y+99,b"HOST WIFI AT BOOT:",1,0xa0a0a6,inner);
-        d.text(x,y+116,if s.wifi_len==0{b"NOT PROVIDED"}else{&s.wifi[..s.wifi_len]},1,GOLD,inner);
-        d.text(x,y+137,b"NO RADIO PASSTHROUGH / NO RSSI",1,0xa0a0a6,inner);
+        let r=popup(d);panel(d,r,clip,true);let i=clip.intersect(rect(r.x+10,r.y+8,r.w-20,r.h-16));let x=r.x+14;let y=r.y+12;
+        d.text(x,y,b"AETHER NET / DEBUG",2,LIGHT,i);
+        d.text(x,y+32,b"Adapter: E1000E / NAT",2,TEXT,i);
+        d.text(x,y+56,if s.net.level>=3{b"IPv4: 10.0.2.15"}else{b"IPv4: not assigned"},2,TEXT,i);
+        d.text(x,y+80,if s.net.level>=4{b"Gateway: reachable"}else{b"Gateway: pending"},2,net_color(s),i);
+        d.text(x,y+104,if s.net.level>=5{b"DNS: A answer"}else if s.net.dns_failed{b"DNS: failed"}else{b"DNS: pending"},2,net_color(s),i);
+        d.text(x,y+136,b"Host Wi-Fi at boot",2,MUTED,i);
+        d.text(x,y+160,if s.wifi_len==0{b"Not provided"}else{&s.wifi[..s.wifi_len]},2,LIGHT,i);
+        d.text(x,y+190,b"Virtual Ethernet / no radio RSSI",1,MUTED,i);
     }
 }
 fn render(s:&Scene,d:Display,dirty:Rect){
     let clip=dirty.intersect(d.bounds());
+    // Placeholder matte background until the supplied wallpaper arrives.
     d.fill(d.bounds(),clip,BG);
-    d.fill(rect(0,0,d.width,48),clip,0x141418);
-    d.fill(rect(0,47,d.width,1),clip,GOLD);
-    d.text(18,15,b"NULLXES / AETHER OS",2,GOLD,clip);
-    d.fill(rect(0,d.height-36,d.width,36),clip,0x141418);
-    d.text(12,d.height-20,b"COMPOSER 2.0 / PREVIEW",1,0xa0a0a6,clip);
-    for (i,w) in s.windows.iter().enumerate(){
-        let r=w.r;
-        bevel(d,r,clip,i==1);
-        d.fill(rect(r.x+2,r.y+3,r.w-4,32),clip,0x2a2a2f);
-        let inner=clip.intersect(rect(r.x+1,r.y+1,r.w-2,r.h-2));
-        d.text(r.x+12,r.y+10,w.title,2,if i==1{GOLD}else{0xb0b5bf},inner);
-        for (n,line) in w.lines.iter().enumerate(){d.text(r.x+12,r.y+55+n as i32*26,line,2,0xd9dde4,inner);}
-    }
-    chrome(s,d,clip);
-    for y in 0..16{d.fill(rect(s.x,s.y+y,(y/2+1).min(9),1),clip,0x090a0c);}
-    for y in 1..13{d.fill(rect(s.x+1,s.y+y,(y/2).max(1),1),clip,0xffffff);}
+    let focused=active(s);
+    for (i,&w) in s.windows.iter().enumerate(){if w.visible{draw_window(s,d,w,clip,Some(i)==focused);}}
+    draw_chrome(s,d,clip);
+    for y in 0..17{d.fill(rect(s.x,s.y+y,(y/2+1).min(10),1),clip,0x09090b);}
+    for y in 1..14{d.fill(rect(s.x+1,s.y+y,(y/2).max(1),1),clip,0xffffff);}
     d.present(clip);
 }
+fn focus(s:&mut Scene,i:usize){
+    let w=s.windows[i];for j in i..2{s.windows[j]=s.windows[j+1];}s.windows[2]=w;s.windows[2].visible=true;
+}
+fn launch(s:&mut Scene,k:u8){
+    if k==3{s.net_open=!s.net_open;if s.net_open{debug::write(b"AETHER NETWORK DEBUG PANEL OPEN\n");}return;}
+    if let Some(i)=s.windows.iter().position(|w|w.kind==k){focus(s,i);}
+}
+fn maximize(s:&mut Scene,d:Display){
+    let w=&mut s.windows[2];
+    if w.maximized{w.r=w.restore;w.maximized=false;}
+    else{w.restore=w.r;w.r=rect(8,54,d.width-16,(d.height-138).max(92));w.maximized=true;}
+}
 pub(crate) fn initialize(){
-    let Some(d)=graphics::display()else{return;};
-    let s=unsafe{&mut *SCENE.0.get()};
-    let w=(d.width-32).min(510);let h=(d.height-100).min(210);
-    s.windows[0].r=rect(16,60,w,h);
-    s.windows[1].r=rect((d.width-w-16).max(16),(d.height-h-50).max(60),w,h);
+    let Some(d)=graphics::display()else{return;};let s=unsafe{&mut *SCENE.0.get()};
+    let left=if d.width>=700{78}else{8};let width=(d.width-left-16).min(580);let height=(d.height-144).max(96).min(340);
+    let right=(d.width-width-16).max(left);
+    s.windows[0].r=rect(left,60,width.min(380),height.min(260));
+    s.windows[1].r=rect(right,(d.height-height-86).max(60),width,height);
+    s.windows[2].r=rect(right,60,width,height);
     s.x=d.width/2;s.y=d.height/2;s.online=true;
-    (s.wifi,s.wifi_len)=host_wifi();s.net=crate::net::status();
+    (s.wifi,s.wifi_len)=host_wifi();s.net=crate::net::status();refresh(s);
     if s.wifi_len!=0{debug::write(b"AETHER HOST WIFI BOOT LABEL READY\n");}
+    say(s,b"NULLXES AETHER / Native shell");say(s,b"Type help and press Enter.");
     render(s,d,d.bounds());
-    debug::write(b"AETHER WINDOW COMPOSITOR ONLINE\n");
-    debug::write(b"AETHER COMPOSITOR FIRST FRAME PRESENTED\n");
-    debug::write(b"AETHER COMPOSER 2 SHELL PREVIEW ONLINE\n");
+    debug::write(b"AETHER WINDOW COMPOSITOR ONLINE\nAETHER COMPOSITOR FIRST FRAME PRESENTED\nAETHER COMPOSER 2.5 ONLINE\n");
 }
 pub(crate) fn poll(){
-    let Some(d)=graphics::display()else{return;};
-    let s=unsafe{&mut *SCENE.0.get()};if !s.online{return;}
-    // Refresh status even with no keyboard or mouse activity.
+    let Some(d)=graphics::display()else{return;};let s=unsafe{&mut *SCENE.0.get()};if !s.online{return;}
+    let mut damage:Option<Rect>=None;
+    let mut add=|r:Rect|{damage=Some(damage.map_or(r,|old|old.union(r)));};
     let net=crate::net::status();
-    if net!=s.net{
-        s.net=net;let mut dirty=net_area(d);if s.net_open{dirty=dirty.union(popup(d));}
-        dirty=dirty.union(dock_button(d,2));render(s,d,dirty);
-        debug::write(b"AETHER NETWORK STATUS UI UPDATED\n");
+    if net!=s.net{s.net=net;add(net_area(d));add(dock(d));if s.net_open{add(popup(d));}debug::write(b"AETHER NETWORK STATUS UI UPDATED\n");}
+    let now=crate::timer::ticks();
+    if now.wrapping_sub(s.last_refresh)>=100{
+        s.last_refresh=now;let old=s.entries;let old_count=s.count;refresh(s);
+        for w in &s.windows{if w.visible&&(w.kind==0||w.kind==1&&(old!=s.entries||old_count!=s.count)){add(w.r);}}
     }
-    // Only idle owns scene/backbuffer; input IRQ only touches its own queue.
-    for _ in 0..16{
-        let Some(e)=crate::input::pop()else{break;};
-        let mut dirty=cursor(s);
+    for _ in 0..32{
+        let Some(e)=crate::input::pop()else{break;};add(cursor(s));
         match e{
-            Event::Key(0x0f)=>{s.windows.swap(0,1);dirty=d.bounds();},
-            Event::Key(0x31)=>{s.net_open=!s.net_open;dirty=dirty.union(popup(d)).union(dock(d));},
-            Event::Key(_)=>{},
+            Event::Key(0x0f)=>{if let Some(i)=(0..2).rev().find(|&i|s.windows[i].visible){focus(s,i);add(d.bounds());}}
+            Event::Key(k)=>{
+                if k==1&&s.net_open{s.net_open=false;add(d.bounds());}
+                else if k==0x3b{launch(s,0);add(d.bounds());}
+                else if k==0x3c{launch(s,1);add(d.bounds());}
+                else if k==0x3d{launch(s,2);add(d.bounds());}
+                else if k==0x3e{launch(s,3);add(d.bounds());}
+                else if let Some(i)=active(s){
+                    if s.windows[i].kind==2{
+                        if k==0x1c{execute(s);}
+                        else if k==0x0e{s.command_len=s.command_len.saturating_sub(1);}
+                        else if let Some(c)=key_ascii(k){if s.command_len<s.command.len(){s.command[s.command_len]=c;s.command_len+=1;}}
+                        add(s.windows[i].r);
+                    }
+                }
+            }
             Event::Mouse(dx,dy,b)=>{
-                let old=(s.x,s.y);
-                s.x=(s.x+i32::from(dx)).clamp(0,d.width-1);
-                s.y=(s.y+i32::from(dy)).clamp(0,d.height-1);
+                let old=(s.x,s.y);s.x=(s.x+i32::from(dx)).clamp(0,d.width-1);s.y=(s.y+i32::from(dy)).clamp(0,d.height-1);
                 if b&1!=0&&s.buttons&1==0{
-                    if net_area(d).contains(s.x,s.y)||dock_button(d,2).contains(s.x,s.y){
-                        s.net_open=!s.net_open;s.drag=false;dirty=dirty.union(popup(d)).union(dock(d));
-                        if s.net_open{debug::write(b"AETHER NETWORK DEBUG PANEL OPEN\n");}
-                    }else if s.net_open&&popup(d).contains(s.x,s.y){s.drag=false;}
-                    else if dock(d).contains(s.x,s.y){
-                        let title: &[u8]=if dock_button(d,0).contains(s.x,s.y){b"SYSTEM"}else{b"WORKSPACE"};
-                        if s.windows[0].title==title{s.windows.swap(0,1);dirty=d.bounds();}s.drag=false;
-                    }else{for i in (0..2).rev(){
-                        if s.windows[i].r.contains(s.x,s.y){
-                            if i==0{s.windows.swap(0,1);dirty=d.bounds();}
-                            s.drag=s.y<s.windows[1].r.y+35;break;
+                    s.drag=false;let mut hit=false;
+                    if net_area(d).contains(s.x,s.y){launch(s,3);hit=true;}
+                    else{for k in 0..4{if dock_button(d,k).contains(s.x,s.y)||(d.width>=700&&sidebar(d,k).contains(s.x,s.y)){launch(s,k as u8);hit=true;break;}}}
+                    if hit{add(d.bounds());}
+                    else if s.net_open&&popup(d).contains(s.x,s.y){}
+                    else if let Some(i)=s.windows.iter().rposition(|w|w.visible&&w.r.contains(s.x,s.y)){
+                        focus(s,i);let w=s.windows[2];let r=w.r;add(d.bounds());
+                        if close_button(r).contains(s.x,s.y)||min_button(r).contains(s.x,s.y){s.windows[2].visible=false;}
+                        else if max_button(r).contains(s.x,s.y){maximize(s,d);}
+                        else if s.y<r.y+40&&!w.maximized{s.drag=true;}
+                        else if w.kind==1{
+                            if let Some(m)=(0..4).find(|&m|mount_button(r,m).contains(s.x,s.y)){s.mount=m;s.selected=usize::MAX;s.preview=Line::EMPTY;refresh(s);}
+                            else if s.mount==0{if let Some(j)=(0..3).find(|&j|file_row(r,j).contains(s.x,s.y)){s.mount=j+1;s.selected=usize::MAX;s.preview=Line::EMPTY;refresh(s);}}
+                            else if let Some(j)=(0..s.count.min(shown_rows(r))).find(|&j|file_row(r,j).contains(s.x,s.y)){preview(s,j);}
                         }
-                    }}
+                    }
                 }
                 if b&1==0{s.drag=false;}
-                if s.drag{
-                    let r=&mut s.windows[1].r;let before=*r;
+                if s.drag&&s.buttons&1!=0{
+                    let r=&mut s.windows[2].r;let before=*r;
                     r.x=(r.x+s.x-old.0).clamp(0,(d.width-r.w).max(0));
-                    r.y=(r.y+s.y-old.1).clamp(49,(d.height-r.h-36).max(49));
-                    dirty=dirty.union(before).union(*r);
+                    r.y=(r.y+s.y-old.1).clamp(49,(d.height-r.h-76).max(49));
+                    add(rect(before.x,before.y,before.w+5,before.h+7));add(rect(r.x,r.y,r.w+5,r.h+7));
                 }
                 s.buttons=b;
             }
         }
-        render(s,d,dirty.union(cursor(s)));
+        add(cursor(s));
         if !s.first_input{s.first_input=true;debug::write(b"AETHER COMPOSITOR INPUT EVENT PASS\n");}
     }
+    if let Some(r)=damage{render(s,d,r);}
 }
