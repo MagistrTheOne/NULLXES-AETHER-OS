@@ -1,12 +1,13 @@
-//! BSP-only shared-memory registry. One zero-initialized page per object.
+//! BSP-only shared-memory registry. Up to 256 zero-initialized pages per object.
 //! The AP never enters user roots. Closing revokes future attaches, while
 //! existing mappings remain valid until detach or process reaping.
 use core::cell::UnsafeCell;
 use crate::{memory::{self,vmm::AddressSpace},scheduler,usercopy};
 const CAP:usize=8;
+const PAGES:usize=256;
 #[derive(Clone,Copy)]
-struct Object{handle:u64,owner:u64,peer:u64,pa:u64,refs:u8,closed:bool}
-impl Object{const EMPTY:Self=Self{handle:0,owner:0,peer:0,pa:0,refs:0,closed:false};}
+struct Object{handle:u64,owner:u64,peer:u64,frames:[u64;PAGES],n:usize,refs:usize,closed:bool}
+impl Object{const EMPTY:Self=Self{handle:0,owner:0,peer:0,frames:[0;PAGES],n:0,refs:0,closed:false};}
 struct Registry{objects:[Object;CAP],next:u64}
 struct Global(UnsafeCell<Registry>);
 unsafe impl Sync for Global{}
@@ -17,11 +18,11 @@ fn state()->&'static mut Registry{
     unsafe{&mut*S.0.get()}
 }
 fn collect(o:&mut Object)->Result<(),&'static str>{
-    if o.closed&&o.refs==0{memory::free_frame(o.pa)?;*o=Object::EMPTY;}
+    if o.closed&&o.refs==0{for &pa in &o.frames[..o.n]{memory::free_frame(pa)?;}*o=Object::EMPTY;}
     Ok(())
 }
 pub(crate) fn release_mapping(pa:u64)->Result<(),&'static str>{
-    let s=state();let o=s.objects.iter_mut().find(|o|o.handle!=0&&o.pa==pa).ok_or("shared frame absent")?;
+    let s=state();let o=s.objects.iter_mut().find(|o|o.handle!=0&&o.frames[..o.n].contains(&pa)).ok_or("shared frame absent")?;
     o.refs=o.refs.checked_sub(1).ok_or("shared ref underflow")?;
     collect(o)
 }
@@ -34,31 +35,42 @@ pub(crate) fn owner_exit(pid:u64)->Result<(),&'static str>{
     }Ok(())
 }
 pub(crate) fn initialize(){crate::debug::write(b"AETHER SHARED MEMORY REGISTRY ONLINE\n");}
-pub(crate) fn status()->(usize,usize){
+pub(crate) fn status()->(usize,usize,usize){
     let _g=scheduler::IrqGuard::new();
     let s=state();
-    (s.objects.iter().filter(|o|o.handle!=0).count(),s.objects.iter().map(|o|usize::from(o.refs)).sum())
+    (s.objects.iter().filter(|o|o.handle!=0).count(),s.objects.iter().map(|o|o.n).sum(),s.objects.iter().map(|o|o.refs).sum())
 }
-fn create(pid:u64,space:&mut AddressSpace,out:u64)->Result<u64,i64>{
+fn create(pid:u64,space:&mut AddressSpace,out:u64,bytes:u64)->Result<u64,i64>{
+    if bytes==0||bytes> PAGES as u64*4096{return Err(-22);}
+    let n=bytes.div_ceil(4096)as usize;
     if !memory::vmm::user_access(out,8,true){return Err(-14);}
     let s=state();
     let i=s.objects.iter().position(|o|o.handle==0).ok_or(-28i64)?;
     if s.next>=i64::MAX as u64{return Err(-75);}
-    let pa=memory::allocate_frame().ok_or(-12i64)?;
-    let va=match space.attach_shared(pa,true){
-        Ok(v)=>v,Err(e)=>{memory::free_frame(pa).expect("shared allocation rollback");return Err(e);}
+    let mut frames=[0;PAGES];
+    for i in 0..n{
+        let Some(pa)=memory::allocate_frame()else{
+            for &p in &frames[..i]{memory::free_frame(p).expect("shared allocation rollback");}
+            return Err(-12);
+        };
+        frames[i]=pa;
+    }
+    let va=match space.attach_shared(&frames[..n],true){
+        Ok(v)=>v,Err(e)=>{for &p in &frames[..n]{memory::free_frame(p).expect("shared mapping rollback");}return Err(e);}
     };
     let handle=s.next;s.next+=1;
     if !usercopy::write(out,&handle.to_le_bytes()){
-        space.detach_shared(pa).expect("shared copyout rollback");
-        memory::free_frame(pa).expect("shared allocation rollback");
+        space.detach_shared(&frames[..n]).expect("shared copyout rollback");
+        for &p in &frames[..n]{memory::free_frame(p).expect("shared allocation rollback");}
         return Err(-14);
     }
-    s.objects[i]=Object{handle,owner:pid,peer:0,pa,refs:1,closed:false};
-    crate::debug::write(b"AETHER USER SHM CREATE MAPPED\n");Ok(va)
+    s.objects[i]=Object{handle,owner:pid,peer:0,frames,n,refs:n,closed:false};
+    crate::debug::write(b"AETHER USER SHM CREATE MAPPED\n");
+    if n>1{crate::debug::write(b"AETHER USER MULTIPAGE SHM MAPPED\n");}Ok(va)
 }
 pub(crate) fn call(pid:u64,space:&mut AddressSpace,op:u64,a:[u64;6])->Result<u64,i64>{
-    if op==36{return create(pid,space,a[0]);}
+    if op==36{return create(pid,space,a[0],4096);}
+    if op==41{return create(pid,space,a[0],a[1]);}
     let s=state();
     let o=s.objects.iter_mut().find(|o|o.handle!=0&&o.handle==a[0]).ok_or(-9i64)?;
     match op{
@@ -70,15 +82,15 @@ pub(crate) fn call(pid:u64,space:&mut AddressSpace,op:u64,a:[u64;6])->Result<u64
         }
         38=>{
             if o.closed||(o.owner!=pid&&o.peer!=pid){return Err(-13);}
-            if usize::from(o.refs)>=scheduler::MAX{return Err(-28);}
-            let va=space.attach_shared(o.pa,false)?;o.refs+=1;
+            if o.refs>=o.n*scheduler::MAX{return Err(-28);}
+            let va=space.attach_shared(&o.frames[..o.n],false)?;o.refs+=o.n;
             crate::debug::write(b"AETHER USER SHM ATTACHED\n");Ok(va)
         }
         39=>{
             // A revoked peer may still detach its existing mapping.
             // AddressSpace checks the actual physical page is shared here.
-            space.detach_shared(o.pa)?;
-            o.refs=o.refs.checked_sub(1).expect("shared ref ownership");
+            space.detach_shared(&o.frames[..o.n])?;
+            o.refs=o.refs.checked_sub(o.n).expect("shared ref ownership");
             collect(o).expect("shared frame release");
             crate::debug::write(b"AETHER USER SHM DETACHED\n");Ok(0)
         }
