@@ -202,3 +202,7 @@ AETHER TASK HEARTBEAT 100 RUNS PASS
 AETHER TASK HOUSEKEEPING 100 RUNS PASS
 
 Build and QEMU runtime verification must be performed locally.
+
+## STAGE 04.0: stackful cooperative kernel threads
+
+Eight reusable static 32 KiB stack slots, round-robin dispatcher, explicit yield and exit, SysV nonvolatile integer register and RSP switching. All switches occur with IF clear; thread bodies run with IRQ0 enabled. Stack canaries and saved RSP bounds are checked. Two threads validate stack addresses, stack locals, six nonvolatile registers and IF restoration over 100 yields each; exit and slot reuse are checked. No SIMD/FPU context, guard pages, preemption, SMP, user address spaces or blocking primitives. The integer-only x86_64-unknown-none target is required. Local compilation and QEMU verification pending.

@@ -4,6 +4,7 @@
 
 mod boot;
 mod cpu;
+mod context;
 mod debug;
 mod interrupts;
 mod memory;
@@ -77,11 +78,6 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
     // SAFETY: BSP CPL0, IDT IRQ0 installed, PIC masked except PIT IRQ0.
     unsafe {
         timer::initialize();
-        cpu::instructions::sti();
-        let mut scheduler = scheduler::Scheduler::new();
-        loop {
-            cpu::instructions::hlt();
-            scheduler.dispatch();
-        }
+        scheduler::run();
     }
 }
