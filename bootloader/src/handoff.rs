@@ -3,7 +3,7 @@ use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 
 use crate::boot_protocol::{
-    AetherBootInfo, VALID_FINAL_MEMORY_MAP, VALID_FRAMEBUFFER, VALID_PRELIMINARY_MEMORY_MAP,
+    AetherBootInfo, VALID_FINAL_MEMORY_MAP, VALID_FRAMEBUFFER, VALID_PRELIMINARY_MEMORY_MAP, VALID_ACPI_TOPOLOGY, VALID_AP_BOOTSTRAP,
 };
 use crate::elf::PAGE;
 use crate::kernel_loader::{GUARD_PAGES, Pages, PreparedKernel};
@@ -53,6 +53,7 @@ struct Ready {
     transition: Transition,
     map: Pages,
     physical_limit: u64,
+    ap_bootstrap: Option<Pages>,
 }
 
 fn code_pages() -> uefi::Result<(u64, u64)> {
@@ -70,7 +71,7 @@ fn code_pages() -> uefi::Result<(u64, u64)> {
     Ok((code, bytes))
 }
 
-fn prepare(kernel: &PreparedKernel, info: &AetherBootInfo) -> uefi::Result<Ready> {
+fn prepare(kernel: &PreparedKernel, info: &mut AetherBootInfo) -> uefi::Result<Ready> {
     let cpu = Cpu::inspect()?;
     let (code, code_bytes) = code_pages()?;
     let map = Pages::allocate(FINAL_MAP_PAGES, MemoryType::LOADER_DATA)?;
@@ -117,8 +118,20 @@ fn prepare(kernel: &PreparedKernel, info: &AetherBootInfo) -> uefi::Result<Ready
         let base = start & !(PAGE - 1);
         tables.map(base, base, end - base, true, false, cpu.uc_bits)?;
     }
+    // Reserve only; no AP is started in this stage. Both pages remain NX.
+    let mut ap_bootstrap=None;
+    if info.validity&VALID_ACPI_TOPOLOGY!=0 && info.acpi_cpus[..info.acpi_cpu_count as usize].iter().filter(|r|r[2]&1!=0).count()>1 {
+        if let Ok(p)=Pages::allocate_with(2,MemoryType::LOADER_DATA,boot::AllocateType::MaxAddress(0xfffff)){
+            let base=p.address();
+            if base>=PAGE && base<=0xfe000{
+                tables.map(base,base,2*PAGE,true,false,0)?;
+                info.ap_bootstrap_base=base;info.validity|=VALID_AP_BOOTSTRAP;
+                ap_bootstrap=Some(p);
+            }
+        }
+    }
     tables.require_guard(stack)?;
-    Ok(Ready { tables, transition, map, physical_limit: cpu.physical_limit })
+    Ok(Ready { tables, transition, map, physical_limit: cpu.physical_limit, ap_bootstrap })
 }
 
 fn validate_final_map(bytes: &[u8], stride: usize, version: u32, limit: u64) -> uefi::Result {
@@ -143,7 +156,7 @@ fn validate_final_map(bytes: &[u8], stride: usize, version: u32, limit: u64) -> 
 /// Returns only when preparation fails before the first ExitBootServices call.
 /// Once an exit has been attempted, firmware may have partially shut down.
 pub(crate) fn start(mut kernel: PreparedKernel, mut info: AetherBootInfo) -> uefi::Result<core::convert::Infallible> {
-    let Ready { tables, transition, mut map, physical_limit } = prepare(&kernel, &info)?;
+    let Ready { tables, transition, mut map, physical_limit, ap_bootstrap } = prepare(&kernel, &mut info)?;
     let image = boot::image_handle().as_ptr();
     let system_table = table::system_table_raw().ok_or(Status::NOT_READY)?;
     // SAFETY: The entry point initialized the EFI system table. Copy the
@@ -191,6 +204,7 @@ pub(crate) fn start(mut kernel: PreparedKernel, mut info: AetherBootInfo) -> uef
                 core::mem::forget(kernel);
                 core::mem::forget(tables);
                 core::mem::forget(map);
+                core::mem::forget(ap_bootstrap);
                 // SAFETY: All mappings and descriptors were installed in
                 // owned memory before exit. The prepared trampoline never returns.
                 unsafe { transition.enter() }
