@@ -19,6 +19,7 @@ mod smp;
 mod ap;
 mod work;
 mod compositor;
+mod clipboard;
 mod io;
 mod pci;
 mod storage;
