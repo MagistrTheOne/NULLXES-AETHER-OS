@@ -171,7 +171,7 @@ fn execute(s:&mut Scene){
     s.command_len=0;refresh(s);
     let c=command.bytes();
     if c==b"clear"{s.lines=[Line::EMPTY;12];s.line_count=0;}
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");}
     else if c==b"version"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
     else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 16 MiB / anonymous 8 MiB");}
@@ -190,7 +190,39 @@ fn execute(s:&mut Scene){
         push(s,l);
         let mut l=Line::EMPTY;let _=write!(l,"Offscreen resources: {}",resources);push(s,l);
         let mut l=Line::EMPTY;let _=write!(l,"Known capsets: {} / contexts: {}",known,contexts);push(s,l);
-        say(s,b"GPU compute backend: unavailable");
+        say(s,if crate::gpu::compute_verified(){b"GPU compute: ADD4 readback verified"}else{b"GPU compute: not verified"});
+    }
+    else if c==b"gpufeatures"{
+        match crate::gpu::shell_features(){
+            Ok((render,compute))=>{
+                say(s,if render{b"BGRA render target: supported"}else{b"BGRA render target: unsupported"});
+                say(s,if compute{b"Compute + SSBO + barrier: supported"}else{b"Compute requirements: unsupported"});
+            }
+            Err(e)=>{let mut l=Line::EMPTY;let _=write!(l,"GPU feature errno {}",e);push(s,l);}
+        }
+    }
+    else if c==b"gpuclear"{
+        let mut l=Line::EMPTY;
+        match crate::gpu::shell_clear(){
+            Ok(pixel)=>{let _=write!(l,"GPU clear 16x16: {:08x}",pixel);}
+            Err(e)=>{let _=write!(l,"GPU clear errno {}",e);}
+        }
+        push(s,l);
+    }
+    else if let Some(args)=c.strip_prefix(b"gpuadd "){
+        let res=(||->Result<[u32;4],i64>{
+            let raw=core::str::from_utf8(args).map_err(|_|-22i64)?;
+            let mut words=raw.split_ascii_whitespace();let mut input=[0u32;8];
+            for v in &mut input{*v=words.next().ok_or(-22i64)?.parse::<u32>().map_err(|_|-22i64)?;}
+            if words.next().is_some(){return Err(-22);}
+            crate::gpu::shell_add(input)
+        })();
+        let mut l=Line::EMPTY;
+        match res{
+            Ok(v)=>{say(s,b"VirGL compute result:");let _=write!(l,"{} {} {} {}",v[0],v[1],v[2],v[3]);}
+            Err(e)=>{let _=write!(l,"GPU compute errno {}",e);}
+        }
+        push(s,l);
     }
     else if c==b"gpucaps"{
         let (_,_,_,_,_,known,_)=crate::gpu::status();
