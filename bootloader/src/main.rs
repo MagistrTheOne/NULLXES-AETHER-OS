@@ -37,7 +37,11 @@ fn main() -> Status {
     let discovery = match &snapshot {
         Ok(map) => {
             map.publish_preliminary(&mut boot_info);
-            let _ = acpi::discover(map, &mut boot_info);
+            if let Err(reason)=acpi::discover(map,&mut boot_info){
+                for &byte in b"AETHER LOADER ACPI UNAVAILABLE: ".iter().chain(reason.as_bytes()).chain(b"\n"){
+                    unsafe{core::arch::asm!("out 0xe9, al",in("al")byte,options(nomem,nostack,preserves_flags));}
+                }
+            }
             memory::summarize(map)
         }
         Err(error) => Err(DiscoveryError::Firmware(error.status())),
