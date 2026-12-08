@@ -171,7 +171,7 @@ fn execute(s:&mut Scene){
     s.command_len=0;refresh(s);
     let c=command.bytes();
     if c==b"clear"{s.lines=[Line::EMPTY;12];s.line_count=0;}
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel");}
     else if c==b"version"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
     else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 16 MiB / anonymous 8 MiB");}
@@ -190,7 +190,64 @@ fn execute(s:&mut Scene){
         push(s,l);
         let mut l=Line::EMPTY;let _=write!(l,"Offscreen resources: {}",resources);push(s,l);
         let mut l=Line::EMPTY;let _=write!(l,"Known capsets: {} / contexts: {}",known,contexts);push(s,l);
-        say(s,if crate::gpu::compute_verified(){b"GPU compute: ADD4 readback verified"}else{b"GPU compute: not verified"});
+        say(s,if crate::gpu::compute_verified(){b"GPU compute: readback verified"}else{b"GPU compute: not verified"});
+    }
+    else if c==b"gputensor"{
+        let (buffers,queued,done,handle,shaders)=crate::gpu::shell_tensor_status();
+        let mut l=Line::EMPTY;let _=write!(l,"Tensor buffers: {} / 8",buffers);push(s,l);
+        let mut l=Line::EMPTY;let _=write!(l,"Queued: {} / completed: {}",queued,done);push(s,l);
+        let mut l=Line::EMPTY;let _=write!(l,"Shell buffer: {}",handle);push(s,l);
+        let mut l=Line::EMPTY;let _=write!(l,"Cached shaders: {}",shaders.count_ones());push(s,l);
+    }
+    else if c==b"gpubuf"||c==b"gpubufclose"{
+        let mut l=Line::EMPTY;
+        match crate::gpu::shell_buffer(c==b"gpubuf"){
+            Ok(h)=>{if c==b"gpubuf"{let _=write!(l,"GPU buffer {} / 4096 bytes",h);}else{let _=l.write_str("GPU buffer closed");}}
+            Err(e)=>{let _=write!(l,"GPU buffer errno {}",e);}
+        }
+        push(s,l);
+    }
+    else if c.starts_with(b"gpumat ")||c.starts_with(b"gpufmat ")||c.starts_with(b"gpufadd ")||c.starts_with(b"gpufmul "){
+        let res=(||->Result<u64,i64>{
+            let raw=core::str::from_utf8(c).map_err(|_|-22i64)?;
+            let mut words=raw.split_ascii_whitespace();
+            let op=match words.next(){Some("gpumat")=>1,Some("gpufmat")=>2,Some("gpufadd")=>3,Some("gpufmul")=>4,_=>return Err(-22)};
+            let mut input=[0u32;8];
+            for v in &mut input{
+                let word=words.next().ok_or(-22i64)?;
+                *v=if op==1{word.parse::<u32>().map_err(|_|-22i64)?}else{crate::gpu::shell_fp(word)?};
+            }
+            if words.next().is_some(){return Err(-22);}
+            crate::gpu::shell_submit(op,input)
+        })();
+        let mut l=Line::EMPTY;
+        match res{
+            Ok(h)=>{let _=write!(l,"GPU job {} queued. Type gpujobs.",h);}
+            Err(e)=>{let _=write!(l,"GPU tensor errno {}",e);}
+        }
+        push(s,l);
+    }
+    else if c==b"gpujobs"{
+        match crate::gpu::shell_job(){
+            Ok(Some(j))=>{
+                let mut l=Line::EMPTY;let _=write!(l,"GPU job {} complete",j.handle);push(s,l);
+                let mut l=Line::EMPTY;
+                for (i,v) in j.words.into_iter().enumerate(){
+                    if j.op==1{let _=write!(l,"{} ",v);}
+                    else if let Some(n)=crate::gpu::shell_fp_integer(v){let _=write!(l,"{} ",n);}
+                    else{let _=write!(l,"0x{:08x} ",v);}
+                    if matches!(j.op,1|2)&&i%2==1{push(s,l);l=Line::EMPTY;}
+                }
+                if !matches!(j.op,1|2){push(s,l);}
+                say(s,if j.exact{b"Exact reference match"}else{b"FP32 readback / no exact reference"});
+            }
+            Ok(None)=>say(s,b"No GPU shell job"),
+            Err(-11)=>say(s,b"GPU job pending"),
+            Err(e)=>{let mut l=Line::EMPTY;let _=write!(l,"GPU job errno {}",e);push(s,l);}
+        }
+    }
+    else if c==b"gpucancel"{
+        match crate::gpu::shell_cancel(){Ok(())=>say(s,b"GPU job cancelled"),Err(e)=>{let mut l=Line::EMPTY;let _=write!(l,"GPU cancel errno {}",e);push(s,l);}}
     }
     else if c==b"gpufeatures"{
         match crate::gpu::shell_features(){
