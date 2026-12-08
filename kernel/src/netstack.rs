@@ -10,7 +10,7 @@ const BCAST:[u8;4]=[255;4];
 const BMAC:[u8;6]=[255;6];
 const PORT:u16=8080;
 const DNS_PORT:u16=53001;
-const DNS_Q:&[u8]=b"\x06aether\x07invalid\x00\x00\x01\x00\x01";
+const DNS_Q:&[u8]=b"\x07example\x03com\x00\x00\x01\x00\x01";
 const RESPONSE:&[u8]=b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nAETHER OS\n";
 const MAX_FRAME:usize=1514;
 pub(crate) struct Packet{data:[u8;MAX_FRAME],len:usize}
@@ -69,7 +69,7 @@ pub(crate) struct Stack{
     mac:[u8;6],gw:Option<[u8;6]>,dns_mac:Option<[u8;6]>,
     lease:Lease,xid:u32,deadline:u64,tries:u8,lease_end:u64,
     icmp_id:u16,icmp_sent:bool,icmp_done:bool,icmp_deadline:u64,
-    dns_id:u16,dns_sent:bool,dns_done:bool,dns_deadline:u64,dns_arp:u8,
+    dns_id:u16,dns_sent:bool,dns_done:bool,dns_deadline:u64,dns_arp:u8,dns_tries:u8,dns_ok:bool,icmp_ok:bool,
     tcp:Tcp,pending:Option<Packet>,rate_epoch:u64,rate:u16,drops:u64,
 }
 impl Stack{
@@ -77,10 +77,17 @@ impl Stack{
         let x=seed();
         Self{mac,gw:None,dns_mac:None,lease:Lease::Discover,xid:x,deadline:0,tries:0,lease_end:0,
             icmp_id:x as u16,icmp_sent:false,icmp_done:false,icmp_deadline:0,
-            dns_id:(x>>16)as u16,dns_sent:false,dns_done:false,dns_deadline:0,dns_arp:0,
+            dns_id:(x>>16)as u16,dns_sent:false,dns_done:false,dns_deadline:0,dns_arp:0,dns_tries:0,dns_ok:false,icmp_ok:false,
             tcp:Tcp::new(),pending:None,rate_epoch:0,rate:0,drops:0}
     }
     pub(crate) fn gateway(&mut self,mac:[u8;6]){self.gw=Some(mac);}
+    /// 1 = link, 2 = gateway, 3 = DHCP, 4 = ICMP, 5 = positive external DNS.
+    pub(crate) fn status(&self,now:u64)->u8{
+        if self.lease==Lease::Bound&&!due(now,self.lease_end){
+            if self.dns_ok {5} else if self.icmp_ok {4} else {3}
+        }else if self.gw.is_some(){2}else{1}
+    }
+    pub(crate) fn dns_failed(&self)->bool{self.dns_done&&!self.dns_ok}
     fn deny(&mut self)->bool{
         self.drops=self.drops.saturating_add(1);
         if self.drops==1{debug::write(b"AETHER FIREWALL FIRST DROP\n");}
@@ -220,12 +227,14 @@ impl Stack{
     fn dns_receive(&mut self,b:&[u8])->bool{
         if !self.dns_sent||self.dns_done||b.len()<12+DNS_Q.len()||be16(b,0)!=self.dns_id||
             be16(b,2)&0xfa00!=0x8000||be16(b,4)!=1||&b[12..12+DNS_Q.len()]!=DNS_Q{return self.deny();}
-        // Reserved .invalid name: only a structurally complete NXDOMAIN
-        // or NOERROR response is reported, never trust an address from it.
-        let rcode=be16(b,2)&15;if rcode!=0&&rcode!=3{return self.deny();}
+        // Require a structurally valid response and an A answer to the fixed
+        // diagnostic name. DNS is not authenticated; this is not a TLS probe.
+        let rcode=be16(b,2)&15;
         let mut at=12+DNS_Q.len();let count=u32::from(be16(b,6))+u32::from(be16(b,8))+u32::from(be16(b,10));
         if count>64{return self.deny();}
-        for _ in 0..count{
+        let answers=u32::from(be16(b,6));let mut has_a=false;
+        for index in 0..count{
+            let owner=at;
             // Skip a wire-format name, validating label bounds and backward
             // compression pointers. No recursive decompression or allocation.
             loop{
@@ -240,11 +249,19 @@ impl Stack{
                 if len>63||at+1+len>b.len(){return self.deny();}at+=1+len;
             }
             if at+10>b.len(){return self.deny();}
-            let len=be16(b,at+8)as usize;at+=10;
-            if len>b.len()-at{return self.deny();}at+=len;
+            let kind=be16(b,at);let class=be16(b,at+2);let len=be16(b,at+8)as usize;at+=10;
+            if len>b.len()-at{return self.deny();}
+            let question_name=&DNS_Q[..DNS_Q.len()-4];
+            let same=b.get(owner..owner+2)==Some(&[0xc0,0x0c])||b.get(owner..owner+question_name.len())==Some(question_name);
+            if index<answers&&same&&kind==1&&class==1&&len==4&&b[at..at+4]!=[0;4]{has_a=true;}
+            at+=len;
         }
         if at!=b.len(){return self.deny();}
-        self.dns_done=true;debug::write(b"AETHER DNS RESPONSE PASS\n");true
+        self.dns_done=true;self.dns_ok=rcode==0&&has_a;
+        debug::write(b"AETHER DNS RESPONSE PASS\n");
+        if self.dns_ok{debug::write(b"AETHER EXTERNAL DNS A ANSWER PASS\n");}
+        else{debug::write(b"AETHER DNS RESPONSE NO A ANSWER\n");}
+        true
     }
     pub(crate) fn receive(&mut self,f:&[u8],now:u64)->bool{
         if !self.rate_ok(now)||f.len()<42||f[6]&1!=0||f[6..12]==[0;6]||
@@ -286,7 +303,7 @@ impl Stack{
             1 if self.icmp_sent&&!self.icmp_done&&!due(now,self.icmp_deadline)&&data.len()==16&&
                 data[0]==0&&data[1]==0&&checksum(data)==0&&be16(data,4)==self.icmp_id&&
                 be16(data,6)==1&&&data[8..]==b"AETHER06"=>{
-                self.icmp_done=true;debug::write(b"AETHER IPV4 ICMP ECHO PASS\n");true
+                self.icmp_done=true;self.icmp_ok=true;debug::write(b"AETHER IPV4 ICMP ECHO PASS\n");true
             }
             6=>self.tcp_receive(data,now),
             _=>self.deny()
@@ -295,7 +312,7 @@ impl Stack{
     pub(crate) fn poll(&mut self,now:u64)->Option<Packet>{
         let gw=self.gw?;
         if self.lease==Lease::Bound&&due(now,self.lease_end){
-            self.lease=Lease::Failed;self.tcp=Tcp::new();self.pending=None;
+            *self=Self::new(self.mac);self.gw=Some(gw);
             debug::write(b"AETHER DHCP LEASE EXPIRED NETWORK CLOSED\n");
         }
         if let Some(p)=self.pending.take(){return Some(p);}
@@ -313,20 +330,22 @@ impl Stack{
         if self.icmp_sent&&!self.icmp_done&&due(now,self.icmp_deadline){
             self.icmp_done=true;debug::write(b"AETHER ICMP UNAVAILABLE TIMEOUT\n");
         }
+        if self.dns_sent&&!self.dns_done&&due(now,self.dns_deadline){
+            if self.dns_tries>=3{self.dns_done=true;debug::write(b"AETHER DNS UNAVAILABLE TIMEOUT\n");}
+            else{self.dns_sent=false;self.dns_id=self.dns_id.wrapping_add(1);}
+        }
         if !self.dns_sent&&!self.dns_done{
             if let Some(mac)=self.dns_mac{
                 let mut b=[0u8;12+DNS_Q.len()];put16(&mut b,0,self.dns_id);
                 put16(&mut b,2,0x0100);put16(&mut b,4,1);b[12..].copy_from_slice(DNS_Q);
-                self.dns_sent=true;self.dns_deadline=now.wrapping_add(300);
+                self.dns_sent=true;self.dns_tries+=1;self.dns_deadline=now.wrapping_add(500);
+                debug::write(b"AETHER DNS QUERY EXAMPLE.COM\n");
                 return Some(udp(self.mac,mac,LOCAL,DNS,DNS_PORT,53,&b));
             }
             if self.dns_arp==0||due(now,self.dns_deadline){
                 if self.dns_arp>=3{self.dns_done=true;debug::write(b"AETHER DNS ARP UNAVAILABLE\n");}
                 else{self.dns_arp+=1;self.dns_deadline=now.wrapping_add(100);return Some(self.arp(DNS,BMAC,false));}
             }
-        }
-        if self.dns_sent&&!self.dns_done&&due(now,self.dns_deadline){
-            self.dns_done=true;debug::write(b"AETHER DNS UNAVAILABLE TIMEOUT\n");
         }
         if self.tcp.state!=TcpState::Closed&&due(now,self.tcp.deadline){
             if self.tcp.retries>=3||self.tcp.acked||matches!(self.tcp.state,TcpState::Established|TcpState::TimeWait){
