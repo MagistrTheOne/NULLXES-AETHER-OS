@@ -2,8 +2,10 @@
 #![no_main]
 
 mod boot_protocol;
+mod elf;
 mod graphics;
 mod handoff;
+mod kernel_loader;
 mod memory;
 mod screen;
 
@@ -26,6 +28,7 @@ fn main() -> Status {
     // valid throughout BootInfo's lifetime, including early returns.
     let snapshot;
     let mut boot_info = AetherBootInfo::new();
+    let mut preparation = kernel_loader::Preparation::run();
     let graphics = graphics::discover(&mut boot_info, screen::render);
     snapshot = handoff::MemoryMap::capture();
     let discovery = match &snapshot {
@@ -35,9 +38,12 @@ fn main() -> Status {
         }
         Err(error) => Err(DiscoveryError::Firmware(error.status())),
     };
-    if !matches!(&graphics, Ok(true))
-        && text_fallback(&discovery, &boot_info, &graphics).is_err()
-    {
+    if let Some(kernel) = &mut preparation.kernel {
+        kernel.store_boot_info(boot_info);
+    }
+    if matches!(&graphics, Ok(true)) {
+        preparation.report_to_serial();
+    } else if text_fallback(&discovery, &boot_info, &graphics, &preparation).is_err() {
         return Status::DEVICE_ERROR;
     }
 
@@ -67,6 +73,7 @@ fn text_fallback(
     discovery: &Result<memory::BootInfo, DiscoveryError>,
     boot_info: &AetherBootInfo,
     graphics: &uefi::Result<bool>,
+    preparation: &kernel_loader::Preparation,
 ) -> core::fmt::Result {
     system::with_stdout(|console| {
         writeln!(
@@ -159,6 +166,7 @@ fn text_fallback(
         } else {
             writeln!(console, "GOP DETAIL: SPLASH RENDERING UNAVAILABLE")?;
         }
+        preparation.report(console)?;
         writeln!(console, "\nBOOT PROTOCOL VERSION: {}", boot_info.protocol_version)?;
         writeln!(console, "BOOT PROTOCOL FOUNDATION READY")?;
         writeln!(console, "PRESS ENTER TO RETURN TO UEFI")
