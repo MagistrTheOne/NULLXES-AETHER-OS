@@ -3,7 +3,7 @@
 use core::mem::size_of;
 
 pub(crate) const MAGIC: u64 = u64::from_le_bytes(*b"AETHERBI");
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 pub(crate) const CAP_GOP: u64 = 1 << 0;
 pub(crate) const CAP_LINEAR_FRAMEBUFFER: u64 = 1 << 1;
@@ -12,6 +12,7 @@ pub(crate) const VALID_FINAL_MEMORY_MAP: u64 = 1 << 0;
 pub(crate) const VALID_DISPLAY_MODE: u64 = 1 << 1;
 pub(crate) const VALID_FRAMEBUFFER: u64 = 1 << 2;
 pub(crate) const VALID_PRELIMINARY_MEMORY_MAP: u64 = 1 << 3;
+pub(crate) const VALID_ACPI_TOPOLOGY: u64 = 1 << 4;
 
 pub(crate) const PIXEL_RGB: u32 = 0;
 pub(crate) const PIXEL_BGR: u32 = 1;
@@ -42,6 +43,21 @@ pub(crate) struct AetherBootInfo {
     pub green_mask: u32,
     pub blue_mask: u32,
     pub reserved_mask: u32,
+
+    // Version 2: validated firmware topology snapshot; addresses are diagnostic.
+    pub acpi_rsdp: u64,
+    pub acpi_madt: u64,
+    pub acpi_lapic: u64,
+    pub acpi_flags: u32,
+    pub acpi_cpu_count: u32,
+    pub acpi_ioapic_count: u32,
+    pub acpi_iso_count: u32,
+    // CPU: APIC ID, ACPI UID, MADT flags.
+    pub acpi_cpus: [[u32;3];64],
+    // I/O APIC: ID, MMIO physical base, GSI base.
+    pub acpi_ioapics: [[u32;3];8],
+    // ISA override: source IRQ, GSI, flags.
+    pub acpi_isos: [[u32;3];16],
 }
 
 impl AetherBootInfo {
@@ -66,6 +82,9 @@ impl AetherBootInfo {
             green_mask: 0,
             blue_mask: 0,
             reserved_mask: 0,
+            acpi_rsdp:0, acpi_madt:0, acpi_lapic:0, acpi_flags:0,
+            acpi_cpu_count:0, acpi_ioapic_count:0, acpi_iso_count:0,
+            acpi_cpus:[[0;3];64],acpi_ioapics:[[0;3];8],acpi_isos:[[0;3];16],
         }
     }
 }
