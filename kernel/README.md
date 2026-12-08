@@ -431,3 +431,30 @@ jobcancel
 The dot example computes [1,2] dot [3,4] = 11 on worker 1. The matrix example computes [[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,50]] on worker 0. Shell accepts up to 32 i16 values and matrix dimension at most 4, also limited by the existing command buffer. The application ABI supports the larger bounds above. Each completed shell result is collected once by jobs; wait or issue jobs again if pending. No new test infrastructure or boot-time synthetic workload added.
 
 Expected boot markers: AETHER SMP TWO CPU RUNTIME ONLINE; AETHER AP COMPUTE WORKER READY BSP PROCESS SCHEDULER ONLY; AETHER MULTICORE COMPUTE DISPATCH ONLINE; existing AETHER USER PROCESS SCHEDULING PASS. Actual completed jobs produce AETHER AP COMPUTE JOB COMPLETED and AETHER BSP COMPUTE JOB COMPLETED from BSP idle reporting; the shell shows the executing worker and arithmetic result. Counters aggregate successfully published jobs. No author-side compilation or execution. Shared user memory, cross-core TLB shootdown, expanded user VA, full multi-CPU task scheduling, and AI tensor acceleration remain open. No bootloader or external PANEL ABI changes.
+
+
+## STAGE 08.3b-a / 08.3c-a — shared user pages, kernel TLB shootdown, terminal clipboard
+
+Terminal: Ctrl+C copies the complete current command (or last output line when the input is empty) into a private guest clipboard. Ctrl+V appends one printable ASCII line without executing it. Both Ctrl keys are tracked by PS/2 make/break codes; shortcuts operate only while the trusted terminal is focused. Input capacity is 96 bytes, horizontally scrolled to keep the cursor visible; oversized appends are refused. No arbitrary mouse selection, Unicode, multi-line paste, SIGINT, or clipboard history. No visual theme changes.
+
+Optional Windows clipboard bridge: add QEMU argument `-serial tcp:127.0.0.1:18482,server=on,wait=off` after the existing `-serial stdio` (COM1 debug remains unchanged). In a second Windows PowerShell console run the repository script `powershell.exe -NoProfile -STA -File .\tools\clipboard.ps1` from the repository root. Start the bridge only for a trusted local guest; the loopback transport has no authentication or encryption. It reads or replaces the host clipboard on explicit guest shortcut requests; no continuous clipboard polling or automatic execution. Guest uses a bounded polled COM2 ASCII/hex protocol, per-request IDs, a one-second guest-tick deadline, focus/input cancellation, and local clipboard fallback if no response. First line only; non-printable/non-ASCII characters are filtered, oversized host lines rejected. Disconnect the bridge by closing its console. The local clipboard also works without this bridge, with a possible fallback delay if COM2 exists. Expected runtime markers: AETHER TERMINAL COM2 CLIPBOARD PORT READY (optional), AETHER TERMINAL CLIPBOARD COPY, AETHER TERMINAL CLIPBOARD PASTE. Copy/paste markers prove guest actions, not independently that Windows clipboard data crossed the bridge.
+
+Shared memory: eight global objects, exactly one physical 4 KiB page each, allocated on demand and zeroed before first exposure. Creator receives a mapped RW/NX page and a monotonically allocated handle. An owner may grant a live PID the ability to attach; both CR3s map the same physical page, possibly at different VAs. One mapping per object per process; up to eight shared pages in the existing free user-page region (indices 256..479). Private anonymous mappings and shared mappings have distinct ownership tracking; MUNMAP cannot release a shared object. Existing mappings remain valid after grant replacement/revocation or owner close/exit; no forced revocation. Closed objects cannot be newly attached, and the frame is released only after the last mapping is detached/reaped. The owner can detach without closing and reattach while open. Object handles are not transferable capabilities by themselves: attach also requires ownership or the explicit PID grant. Process exit removes its grants and closes its owned objects. No named objects, multi-page SHM, user synchronization primitives, AP execution of user CR3s, or POSIX compatibility.
+
+External application syscalls:
+- 36 SHM_CREATE(handle_out_ptr) -> mapped VA; writes u64 handle to checked writable user pointer.
+- 37 SHM_GRANT(handle,peer_pid) -> 0; owner only, PID 0 revokes future peer attachment.
+- 38 SHM_ATTACH(handle) -> mapped VA; owner or granted PID; fails on closed object or duplicate mapping.
+- 39 SHM_DETACH(handle) -> 0; only an existing local mapping can be detached.
+- 40 SHM_CLOSE(handle) -> 0; owner only, blocks future attach, deferred release.
+Negative errno on failure. `shm` shell command reports active objects and mapping counts. The registry runs exclusively on the BSP with IF=0. User PTE edits invalidate the local TLB, and inactive roots have no AP translations. No dedicated shared-memory sample/test application is bundled; runtime cross-process attach/reclamation is not yet verified.
+
+Kernel TLB shootdown: after successful AP startup and local timer/IPI handshake, BSP retires the low bootstrap code mapping from RX to read-only NX and locally invalidates that VA. A dedicated vector 0xf2 on AP reloads CR3 (PCID and global pages disabled there) and atomically acknowledges before BSP enables the compute worker. The reserved bootstrap pages remain owned and are never reused; a timeout reports AP startup incomplete, with no compute dispatch on that AP. This is a real two-core kernel mapping permission update, not a general shootdown implementation for arbitrary user address spaces or multiple APs.
+
+Expected new boot markers:
+AETHER CROSS CORE KERNEL TLB SHOOTDOWN PASS
+AETHER AP TRAMPOLINE RETIRED RO NX
+AETHER SHARED MEMORY REGISTRY ONLINE
+AETHER AP COMPUTE WORKER READY BSP PROCESS SCHEDULER ONLY
+
+Manual build and runtime acceptance pending. Loader ABI v2, PANEL application ABI, desktop appearance and prior BSP process scheduler remain unchanged. The preceding 08.2g-a/h-a user screenshots confirmed BSP 1x1 and 2x2 matrix arithmetic and one completed AP job; the log showed a DNS timeout, so DNS remains intermittent.
