@@ -181,3 +181,15 @@ pub(crate) fn status()->Status{
     if !n.online||!n.link||reg(n.base,8)&2==0{return Status{level:0,dns_failed:false};}
     Status{level:n.stack.status(crate::timer::ticks()),dns_failed:n.stack.dns_failed()}
 }
+
+
+pub(crate) fn socket_call(id:usize,op:u64,a:[u64;6])->u64{
+    let _g=IrqGuard::new();
+    let Some(n)=(unsafe{&mut*NIC.0.get()}).as_mut()else{return (-100i64)as u64;};
+    if !n.online||!n.link{return (-100i64)as u64;}
+    n.stack.socket_call(id,op,a,crate::timer::ticks())
+}
+pub(crate) fn release(id:usize){
+    let _g=IrqGuard::new();
+    if let Some(n)=(unsafe{&mut*NIC.0.get()}).as_mut(){n.stack.socket_close(id);}
+}
