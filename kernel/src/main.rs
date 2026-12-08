@@ -120,6 +120,11 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
     net::initialize(&mut mapper);
     gpu::initialize(&mut mapper);
     compositor::initialize();
+    if let Err(e)=scheduler::protect_stacks(&mut mapper){
+        debug::write(b"AETHER STACK GUARD INIT FAILED: ");
+        debug::write(e.as_bytes());debug::write(b"\n");
+        unsafe{cpu::halt_forever();}
+    }
     process::initialize(mapper);
     if let Err(reason) = drivers::initialize() {
         debug::write(b"AETHER DRIVER INIT FAILED: ");
