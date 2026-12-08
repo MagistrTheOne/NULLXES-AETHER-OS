@@ -417,6 +417,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
         if vector != 128 {
             crate::security::fault(id, vector);
             crate::security::revoke(id);
+            crate::gui::release(id);
             crate::io::close_process(id);
             (*core).tasks[id].fault = vector as u8 + 1;
             (*core).tasks[id].exit_code = 128 + vector as u32;
@@ -443,7 +444,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
                 } else { (*frame).rax = 0; }
             }
             15 => (*frame).rax = crate::xstate::features(),
-            9..=14 => match crate::io::dispatch(id, number, args) {
+            9..=14 | 16..=24 => match if number>=20 {crate::gui::dispatch(id,number,args)} else {crate::io::dispatch(id,number,args)} {
                 crate::io::Action::Return(value) => (*frame).rax = value,
                 crate::io::Action::Block(key) => {
                     // INT imm8 is precisely two bytes; preserve arguments and ID.
@@ -461,6 +462,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
                 crate::syscall::Outcome::Return(value) => (*frame).rax = value,
                 crate::syscall::Outcome::Exit(code) => {
                     crate::security::revoke(id);
+                    crate::gui::release(id);
                     crate::io::close_process(id);
                     (*core).tasks[id].exit_code = code;
                     (*core).tasks[id].state = State::Exited;
@@ -487,4 +489,26 @@ pub(crate) fn user_pid(id: usize) -> u64 {
 }
 pub(crate) fn wake_all(key: usize) {
     while wake_one(key) {}
+}
+
+
+#[derive(Clone,Copy)]
+pub(crate) struct ProcessInfo{pub pid:u64,pub state:u8,pub ticks:u64}
+pub(crate) fn snapshot(out:&mut[ProcessInfo;MAX])->usize{
+    let _g=IrqGuard::new();let core=CORE.0.get();let mut n=0;
+    for id in 1..MAX{
+        let t=unsafe{&(*core).tasks[id]};if t.pid==0{continue;}
+        let state=match t.state{State::Free=>0,State::Ready=>1,State::Running=>2,State::Sleeping=>3,State::Blocked=>4,State::Exited=>5};
+        out[n]=ProcessInfo{pid:t.pid,state,ticks:t.ticks};n+=1;
+    }n
+}
+pub(crate) fn terminate_user(id:usize)->Result<(),&'static str>{
+    let _g=IrqGuard::new();let core=CORE.0.get();
+    unsafe{
+        if id==0||id>=MAX||(*core).current!=IDLE||(*core).tasks[id].pid==0||
+            matches!((*core).tasks[id].state,State::Free|State::Exited){return Err("process not terminable");}
+        crate::security::revoke(id);crate::gui::release(id);crate::io::close_process(id);
+        (*core).tasks[id].exit_code=143;(*core).tasks[id].fault=0;(*core).tasks[id].wait_key=0;
+        (*core).tasks[id].state=State::Exited;
+    }Ok(())
 }
