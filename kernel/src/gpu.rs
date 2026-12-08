@@ -424,7 +424,7 @@ impl Gpu{
     }
     fn capset_data(&mut self,id:u64,version:u64,out:u64,capacity:u64)->Result<u64,i64>{
         let cap=self.sets[..self.known].iter().copied().find(|c|u64::from(c.id)==id).ok_or(-2i64)?;
-        if version>u64::from(cap.version){return Err(-22);}
+        if !matches!(cap.id,1|2)||version!=u64::from(cap.version){return Err(-22);}
         // This transport deliberately limits the blob to the reserved DMA page.
         if cap.size as usize>RESP_CAP-24||capacity<u64::from(cap.size){return Err(-90);}
         if !crate::memory::vmm::user_access(out,u64::from(cap.size),true){return Err(-14);}
