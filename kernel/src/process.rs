@@ -65,7 +65,7 @@ pub(crate) fn launch_boot_apps() -> Result<(), &'static str> {
 }
 pub(crate) fn poll() -> Result<(), &'static str> {
     let m = unsafe { &mut *MANAGER.0.get() };
-    if !m.started || m.reported { return Ok(()); }
+    if !m.started { return Ok(()); }
     for id in 1..scheduler::MAX {
         let Some(info) = scheduler::exited_user(id) else { continue; };
         let owned = m.slots[id].take().ok_or("missing process ownership")?;
@@ -82,10 +82,11 @@ pub(crate) fn poll() -> Result<(), &'static str> {
                 m.faults += 1;
                 debug::write(b"AETHER USER EXCEPTION ISOLATED PASS\n");
             }
+            3 => { debug::write(b"AETHER DISK APP REAP PASS\n"); }
             _ => return Err("unexpected user process exit"),
         }
     }
-    if m.workers == 2 && m.faults == 1 {
+    if !m.reported && m.workers == 2 && m.faults == 1 {
         if memory::free_count() != m.baseline_frames ||
             m.mapper.as_ref().ok_or("mapper absent")?.arena_used() != m.baseline_tables {
             return Err("process resource leak");
@@ -101,5 +102,47 @@ pub(crate) fn poll() -> Result<(), &'static str> {
         debug::write(b"AETHER USER PROCESS SCHEDULING PASS\n");
         m.reported = true;
     }
+    Ok(())
+}
+
+
+// A bounded supervisor-only staging buffer; never shared with an application.
+const APP_MAX:usize=128*1024;
+static mut APP_IMAGE:[u8;APP_MAX]=[0;APP_MAX];
+pub(crate) fn spawn_disk(path:&[u8])->Result<u64,&'static str>{
+    let _g=scheduler::IrqGuard::new();
+    let m=unsafe{&mut *MANAGER.0.get()};
+    if !m.reported{return Err("boot process validation not finished");}
+    if !path.starts_with(b"/disk/"){return Err("exec requires /disk path");}
+    let file=crate::diskfs::lookup(path)?;
+    let len=file.size as usize;
+    if file.dir||len<64||len>APP_MAX{return Err("invalid disk ELF size");}
+    let buf=unsafe{&mut *ptr::addr_of_mut!(APP_IMAGE)};
+    let result=(||->Result<u64,&'static str>{
+        if crate::diskfs::read_at(file,0,&mut buf[..len])?!=len{return Err("short ELF disk read");}
+        let pid=m.next_pid;
+        m.next_pid=pid.checked_add(1).ok_or("PID exhausted")?;
+        let mapper=m.mapper.as_mut().ok_or("process mapper offline")?;
+        let app=elf::load(mapper,&buf[..len])?;
+        let id=match scheduler::spawn_user(pid,app.space.root(),app.entry,app.stack){
+            Ok(id)=>id,Err(e)=>{mapper.destroy_space(app.space)?;return Err(e);}
+        };
+        assert!(m.slots[id].is_none());
+        m.slots[id]=Some(Owned{space:app.space,pid,kind:3});
+        crate::security::grant_app(id);
+        debug::write(b"AETHER DISK ELF PROCESS LAUNCHED\n");
+        Ok(pid)
+    })();
+    buf[..len].fill(0);
+    result
+}
+pub(crate) fn terminate(pid:u64)->Result<(),&'static str>{
+    let _g=scheduler::IrqGuard::new();
+    let m=unsafe{&*MANAGER.0.get()};
+    if !m.reported{return Err("boot process validation not finished");}
+    let id=scheduler::slot_for_pid(pid).ok_or("PID not found")?;
+    if m.slots[id].as_ref().is_none_or(|p|p.kind!=3||p.pid!=pid){return Err("not a managed disk app");}
+    scheduler::terminate_user(id)?;
+    debug::write(b"AETHER APPLICATION TERMINATED BY PID\n");
     Ok(())
 }
