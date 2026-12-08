@@ -1,0 +1,4 @@
+AETHER PANEL
+Native Ring 3 application.
+Click the panel to change its colors.
+Press Escape with panel focus to exit.
