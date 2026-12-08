@@ -43,6 +43,7 @@ static AETHER_AP_IPI_COUNT:AtomicU64=AtomicU64::new(0);
 static AETHER_AP_TIMER_COUNT:AtomicU64=AtomicU64::new(0);
 static APIC_ID:AtomicU32=AtomicU32::new(u32::MAX);
 static APIC_BASE:AtomicU64=AtomicU64::new(0);
+static BSP_PAT:AtomicU64=AtomicU64::new(0);
 
 unsafe extern "sysv64"{
     static aether_ap_start:u8;
@@ -279,6 +280,7 @@ fn stop()->!{
 extern "sysv64" fn aether_ap_entry(expected:u32)->!{
     descriptors();
     local_cpu();
+    if rdmsr(0x277)!=BSP_PAT.load(Ordering::Acquire){stop();}
     let base=rdmsr(0x1b);
     if base&(1<<11)==0||base&(1<<10)!=0||base&0x000f_ffff_ffff_f000!=APIC_BASE.load(Ordering::Acquire)||read(0x20)>>24!=expected{stop();}
     APIC_ID.store(expected,Ordering::Release);
@@ -296,8 +298,8 @@ extern "sysv64" fn aether_ap_entry(expected:u32)->!{
 }
 fn wait_for(mut condition:impl FnMut()->bool)->Result<bool,&'static str>{
     for _ in 0..100{
-        if condition(){return Ok(true);}
         if AETHER_AP_STATE.load(Ordering::Acquire)==2{return Err("AP reported fatal exception");}
+        if condition(){return Ok(true);}
         delay_us(10_000)?;
     }Ok(condition())
 }
@@ -310,6 +312,7 @@ fn launch(info:&AetherBootInfo,mapper:&mut Mapper)->Result<(),&'static str>{
     let bsp=read(0x20)>>24;
     let id=info.acpi_cpus[..info.acpi_cpu_count as usize].iter().find(|r|r[2]&1!=0&&r[0]!=bsp&&r[0]<=255).ok_or("no enabled xAPIC peer")?[0];
     APIC_BASE.store(physical,Ordering::Release);
+    BSP_PAT.store(rdmsr(0x277),Ordering::Release);
     let vector=(info.ap_bootstrap_base>>12)as u32;
     prepare(mapper,info.ap_bootstrap_base,id)?;
     debug::write(b"AETHER AP TRAMPOLINE RX READY\n");
