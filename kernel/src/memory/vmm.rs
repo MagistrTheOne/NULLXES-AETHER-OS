@@ -135,6 +135,24 @@ impl Mapper {
         Ok(value & ADDR)
     }
 
+    /// Called only for a dedicated loader-backed stack guard page before
+    /// any persistent process roots are created. Do not free its loader frame.
+    pub(crate) fn protect_stack_guard(&mut self,va:u64)->Result<(),&'static str>{
+        if va&4095!=0||va<PAGE||va>=1u64<<47||
+            (unsafe{read_cr3()}&ADDR)!=self.root||crate::cpu::instructions::read_rflags()&0x200!=0{
+            return Err("invalid stack guard contract");
+        }
+        let mut table=self.root;
+        for shift in [39,30,21]{
+            let entry=unsafe{Self::read(table,slot(va,shift))};
+            if entry&P==0||entry&(HUGE|4)!=0{return Err("invalid stack guard ancestor");}
+            table=entry&ADDR;if !self.inside(table){return Err("foreign stack table");}
+        }
+        let i=slot(va,12);let entry=unsafe{Self::read(table,i)};
+        if entry&(P|RW|NX)!=P|RW|NX||entry&4!=0{return Err("invalid stack guard leaf");}
+        unsafe{Self::write(table,i,0);asm!("invlpg [{}]",in(reg)va,options(nostack,preserves_flags));}
+        Ok(())
+    }
     pub(crate) fn map_heap(&mut self) -> Result<(), &'static str> {
         for i in 0..HEAP_PAGES {
             let pa = memory::allocate_frame().ok_or("out of physical frames")?;
