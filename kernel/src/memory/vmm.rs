@@ -269,8 +269,8 @@ impl Mapper {
         // No users execute until the staging page has been sealed.
         unsafe {
             space.with_active(|| {
-                ptr::write_bytes(va as *mut u8, 0, PAGE as usize);
-                ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len());
+                crate::usercopy::zero_raw(va as *mut u8, PAGE as usize);
+                if !data.is_empty(){crate::usercopy::copy_raw(data.as_ptr(), va as *mut u8, data.len());}
                 if !writable {
                     Self::write(space.tables[3], i, pa | P | 4 | if executable { 0 } else { NX });
                     asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
