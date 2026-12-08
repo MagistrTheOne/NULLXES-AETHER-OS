@@ -144,9 +144,13 @@ fn preview(s:&mut Scene,i:usize){
     if e.kind==4{s.cwd=path;s.cwd_len=len;s.selected=usize::MAX;s.preview=Line::EMPTY;refresh(s);return;}
     if e.kind!=2&&e.kind!=5{s.preview=Line::from(if e.kind==1{b"ELF executable - read only"}else{b"IPC pipe - not consumed"});return;}
     let mut b=[0u8;96];
-    s.preview=match crate::io::desktop_read(&path[..len],&mut b){Some(n)=>Line::from(&b[..n]),None=>Line::from(b"Read unavailable")};
-    if s.preview.len==0{s.preview=Line::from(b"Empty file");}
-    debug::write(if e.kind==5{b"AETHER DESKTOP DISK FILE READ\n"}else{b"AETHER DESKTOP RAMFS PREVIEW READ\n"});
+    match crate::io::desktop_read(&path[..len],&mut b){
+        Some(n)=>{
+            s.preview=if n==0{Line::from(b"Empty file")}else{Line::from(&b[..n])};
+            debug::write(if e.kind==5{b"AETHER DESKTOP DISK FILE READ\n"}else{b"AETHER DESKTOP RAMFS PREVIEW READ\n"});
+        }
+        None=>s.preview=Line::from(b"Read unavailable"),
+    }
 }
 fn execute(s:&mut Scene){
     let command=Line::from(&s.command[..s.command_len]);
@@ -154,7 +158,7 @@ fn execute(s:&mut Scene){
     s.command_len=0;refresh(s);
     let c=command.bytes();
     if c==b"clear"{s.lines=[Line::EMPTY;12];s.line_count=0;}
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"rm PATH  mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");}
     else if c==b"version"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
     else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);}
@@ -194,7 +198,15 @@ fn execute(s:&mut Scene){
         }
     }
     else if let Some(p)=c.strip_prefix(b"mkdir "){mutate(s,16,p,b"",0);}
-    else if let Some(p)=c.strip_prefix(b"touch "){mutate(s,25,p,b"",0);}
+    else if let Some(p)=c.strip_prefix(b"touch "){mutate(s,100,p,b"",0);}
+    else if let Some(p)=c.strip_prefix(b"write "){
+        if let Some(i)=p.iter().position(|&v|v==b' '){
+            match crate::io::desktop_write(&p[..i],&p[i+1..]){
+                Ok(())=>{say(s,b"OK");debug::write(b"AETHER VFS MUTATION COMPLETED\n");refresh(s);}
+                Err(e)=>{let mut l=Line::EMPTY;let _=write!(l,"VFS errno {}",e);push(s,l);}
+            }
+        }else{say(s,b"Usage: write PATH TEXT");}
+    }
     else if let Some(p)=c.strip_prefix(b"rm "){mutate(s,17,p,b"",0);}
     else if let Some(p)=c.strip_prefix(b"mv "){
         if let Some(i)=p.iter().position(|&v|v==b' '){mutate(s,18,&p[..i],&p[i+1..],0);}else{say(s,b"Usage: mv OLD NEW");}
