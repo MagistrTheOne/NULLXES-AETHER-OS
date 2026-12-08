@@ -4,13 +4,17 @@ use crate::boot_protocol::{
 };
 use uefi::Status;
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams};
-use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
+use uefi::proto::console::gop::{FrameBuffer, GraphicsOutput, PixelFormat};
 
-pub(crate) fn discover(info: &mut AetherBootInfo) -> uefi::Result {
+pub(crate) fn discover(
+    info: &mut AetherBootInfo,
+    render: impl FnOnce(&mut Surface<'_>) -> bool,
+) -> uefi::Result<bool> {
     let handle = boot::get_handle_for_protocol::<GraphicsOutput>()?;
     // SAFETY: UEFI application execution is synchronous here. While the protocol
-    // is open, this code only reads mode metadata and calls no firmware services
-    // that could change or uninstall GOP. No protocol reference escapes.
+    // is open, discovery and the renderer only access mode metadata and pixel
+    // memory. They call no firmware services that could change or uninstall
+    // GOP. No framebuffer or protocol reference escapes.
     let mut gop = unsafe {
         boot::open_protocol::<GraphicsOutput>(
             OpenProtocolParams {
@@ -54,7 +58,7 @@ pub(crate) fn discover(info: &mut AetherBootInfo) -> uefi::Result {
                 return Err(Status::COMPROMISED_DATA.into());
             }
             info.validity |= VALID_DISPLAY_MODE;
-            return Ok(());
+            return Ok(false);
         }
     };
     info.capabilities |= CAP_LINEAR_FRAMEBUFFER;
@@ -79,5 +83,54 @@ pub(crate) fn discover(info: &mut AetherBootInfo) -> uefi::Result {
     info.framebuffer_address = base;
     info.framebuffer_size = size;
     info.validity |= VALID_FRAMEBUFFER;
-    Ok(())
+    let bgr = match info.framebuffer_pixel_format {
+        PIXEL_BGR => true,
+        PIXEL_RGB => false,
+        _ => return Ok(false),
+    };
+    let required = usize::try_from(required).map_err(|_| Status::COMPROMISED_DATA)?;
+    if required > isize::MAX as usize {
+        return Err(Status::COMPROMISED_DATA.into());
+    }
+    Ok(render(&mut Surface {
+        framebuffer,
+        width,
+        height,
+        pitch: mode.stride() * 4,
+        bgr,
+    }))
+}
+
+pub(crate) struct Surface<'gop> {
+    framebuffer: FrameBuffer<'gop>,
+    pub width: usize,
+    pub height: usize,
+    pitch: usize,
+    bgr: bool,
+}
+
+impl Surface<'_> {
+    pub(crate) fn pixel(&mut self, x: usize, y: usize, [red, green, blue]: [u8; 3]) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let offset = y * self.pitch + x * 4;
+        let pixel: [u8; 4] = if self.bgr {
+            [blue, green, red, 0]
+        } else {
+            [red, green, blue, 0]
+        };
+        // SAFETY: Construction validates pitch * height against the live GOP
+        // buffer and isize::MAX. Clipping limits the write to a visible pixel.
+        // The byte array has alignment 1 and GOP supplies the RGB/BGR byte order.
+        unsafe { self.framebuffer.write_value(offset, pixel) };
+    }
+
+    pub(crate) fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, color: [u8; 3]) {
+        for row in y..y.saturating_add(h).min(self.height) {
+            for column in x..x.saturating_add(w).min(self.width) {
+                self.pixel(column, row, color);
+            }
+        }
+    }
 }

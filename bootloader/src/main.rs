@@ -4,6 +4,7 @@
 mod boot_protocol;
 mod graphics;
 mod memory;
+mod screen;
 
 use boot_protocol::{
     AetherBootInfo, CAP_GOP, PIXEL_BGR, PIXEL_BITMASK, PIXEL_BLT_ONLY, PIXEL_RGB, VALID_DISPLAY_MODE,
@@ -20,7 +21,46 @@ fn main() -> Status {
         return error.status();
     }
 
-    let output = system::with_stdout(|console| {
+    let discovery = memory::discover();
+    let mut boot_info = AetherBootInfo::new();
+    let protocol_version = boot_info.protocol_version;
+    let graphics = graphics::discover(&mut boot_info, |surface| {
+        screen::render(surface, protocol_version, discovery.is_ok(), None)
+    });
+    if !matches!(&graphics, Ok(true))
+        && text_fallback(&discovery, &boot_info, &graphics).is_err()
+    {
+        return Status::DEVICE_ERROR;
+    }
+
+    let input = system::with_stdin(|console| -> uefi::Result {
+        let events = [console.wait_for_key_event()?];
+        let enter = Some(Key::Printable(char16!('\r')));
+
+        loop {
+            boot::wait_for_event(&events).discard_errdata()?;
+            if console.read_key()? == enter {
+                return Ok(());
+            }
+        }
+    });
+
+    match input {
+        Ok(()) => match discovery {
+            Ok(_) => Status::SUCCESS,
+            Err(DiscoveryError::Firmware(status)) => status,
+            Err(DiscoveryError::EmptyRegion | DiscoveryError::Overflow) => Status::COMPROMISED_DATA,
+        },
+        Err(error) => error.status(),
+    }
+}
+
+fn text_fallback(
+    discovery: &Result<memory::BootInfo, DiscoveryError>,
+    boot_info: &AetherBootInfo,
+    graphics: &uefi::Result<bool>,
+) -> core::fmt::Result {
+    system::with_stdout(|console| {
         writeln!(
             console,
             concat!(
@@ -29,17 +69,9 @@ fn main() -> Status {
                 "BOOT ENVIRONMENT READY"
             ),
             env!("CARGO_PKG_VERSION")
-        )
-    });
-
-    if output.is_err() {
-        return Status::DEVICE_ERROR;
-    }
-
-    let discovery = memory::discover();
-    let output = system::with_stdout(|console| -> core::fmt::Result {
+        )?;
         writeln!(console, "\nAETHER MEMORY DISCOVERY")?;
-        match &discovery {
+        match discovery {
             Ok(info) => {
                 writeln!(console, "MEMORY DESCRIPTORS: {}", info.descriptor_count)?;
                 writeln!(
@@ -66,16 +98,6 @@ fn main() -> Status {
                 writeln!(console, "MEMORY DISCOVERY FAILED: ARITHMETIC OVERFLOW")?;
             }
         }
-        Ok(())
-    });
-
-    if output.is_err() {
-        return Status::DEVICE_ERROR;
-    }
-
-    let mut boot_info = AetherBootInfo::new();
-    let graphics = graphics::discover(&mut boot_info);
-    let output = system::with_stdout(|console| {
         writeln!(console, "\nAETHER GRAPHICS DISCOVERY")?;
         let gop_status = if boot_info.capabilities & CAP_GOP != 0 {
             "AVAILABLE"
@@ -116,36 +138,13 @@ fn main() -> Status {
         } else {
             writeln!(console, "FRAMEBUFFER SIZE: UNAVAILABLE")?;
         }
-        if let Err(error) = &graphics {
+        if let Err(error) = graphics {
             writeln!(console, "GOP DETAIL: {:?}", error.status())?;
+        } else {
+            writeln!(console, "GOP DETAIL: MODE UNSUITABLE FOR GRAPHICAL SCREEN")?;
         }
         writeln!(console, "\nBOOT PROTOCOL VERSION: {}", boot_info.protocol_version)?;
         writeln!(console, "BOOT PROTOCOL FOUNDATION READY")?;
         writeln!(console, "PRESS ENTER TO RETURN TO UEFI")
-    });
-
-    if output.is_err() {
-        return Status::DEVICE_ERROR;
-    }
-
-    let input = system::with_stdin(|console| -> uefi::Result {
-        let events = [console.wait_for_key_event()?];
-        let enter = Some(Key::Printable(char16!('\r')));
-
-        loop {
-            boot::wait_for_event(&events).discard_errdata()?;
-            if console.read_key()? == enter {
-                return Ok(());
-            }
-        }
-    });
-
-    match input {
-        Ok(()) => match discovery {
-            Ok(_) => Status::SUCCESS,
-            Err(DiscoveryError::Firmware(status)) => status,
-            Err(DiscoveryError::EmptyRegion | DiscoveryError::Overflow) => Status::COMPROMISED_DATA,
-        },
-        Err(error) => error.status(),
-    }
+    })
 }
