@@ -1,6 +1,6 @@
 //! SMP foundation only: report CPU topology and provide an IRQ-safe spinlock.
-//! Do not start APs until firmware topology, per-CPU interrupt stacks,
-//! scheduler, page-table synchronization and TLB shootdown are ready.
+//! Topology discovery precedes the isolated AP runtime. General scheduling
+//! remains BSP-only until page-table and scheduler synchronization are ready.
 use core::{arch::asm,sync::atomic::{AtomicBool,Ordering}};
 use crate::{cpu::instructions::cpuid,debug,scheduler::IrqGuard};
 
@@ -49,7 +49,7 @@ pub(crate) fn initialize(info:&crate::boot::protocol::AetherBootInfo,mapper:&mut
         Ok(())=>debug::write(b"AETHER APIC TOPOLOGY FOUNDATION ONLINE\n"),
         Err(e)=>{debug::write(b"AETHER ACPI APIC UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");}
     }
-    debug::write(b"AETHER SMP FOUNDATION ONLINE BSP ONLY\n");
+    debug::write(b"AETHER SMP TOPOLOGY DISCOVERY COMPLETE\n");
 }
 
 
