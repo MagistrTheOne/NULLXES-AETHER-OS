@@ -42,6 +42,7 @@ static AETHER_AP_IPI_COUNT:AtomicU64=AtomicU64::new(0);
 #[unsafe(no_mangle)]
 static AETHER_AP_TIMER_COUNT:AtomicU64=AtomicU64::new(0);
 static APIC_ID:AtomicU32=AtomicU32::new(u32::MAX);
+static WORK_READY:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 static APIC_BASE:AtomicU64=AtomicU64::new(0);
 static BSP_PAT:AtomicU64=AtomicU64::new(0);
 
@@ -303,7 +304,13 @@ extern "sysv64" fn aether_ap_entry(expected:u32)->!{
     // One-shot local timer. No frequency or scheduler-tick claim.
     write(0x3e0,3);write(0x320,TIMER);write(0x380,1_000_000);
     AETHER_AP_STATE.store(1,Ordering::Release);
-    loop{unsafe{asm!("sti","hlt",options(nostack));}}
+    loop{
+        // CLI/check/STI-HLT closes the lost-wakeup window. A queued
+        // IPI wakes this CPU even if it arrived before the HLT.
+        unsafe{asm!("cli",options(nostack));}
+        if crate::work::run_one(1){continue;}
+        unsafe{asm!("sti","hlt",options(nostack));}
+    }
 }
 fn wait_for(mut condition:impl FnMut()->bool)->Result<bool,&'static str>{
     for _ in 0..100{
@@ -346,7 +353,21 @@ fn launch(info:&AetherBootInfo,mapper:&mut Mapper)->Result<(),&'static str>{
 }
 pub(crate) fn initialize(info:&AetherBootInfo,mapper:&mut Mapper){
     match launch(info,mapper){
-        Ok(())=>debug::write(b"AETHER AP ISOLATED IDLE BSP SCHEDULER ONLY\n"),
+        Ok(())=>{
+            WORK_READY.store(true,Ordering::Release);
+            debug::write(b"AETHER AP COMPUTE WORKER READY BSP PROCESS SCHEDULER ONLY\n");
+        }
         Err(e)=>{debug::write(b"AETHER AP STARTUP INCOMPLETE: ");debug::write(e.as_bytes());debug::write(b"\n");}
     }
+}
+
+
+pub(crate) fn worker_available()->bool{
+    WORK_READY.load(Ordering::Acquire)&&AETHER_AP_STATE.load(Ordering::Acquire)==1
+}
+/// BSP only. ICR writes serialized against local timer preemption.
+pub(crate) fn kick_worker()->Result<(),&'static str>{
+    let _g=crate::scheduler::IrqGuard::new();
+    if !worker_available(){return Err("AP worker offline");}
+    send(APIC_ID.load(Ordering::Acquire),0x4000|IPI)
 }
