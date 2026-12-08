@@ -521,3 +521,43 @@ Expected boot: AETHER GPU BOUNDED RENDERER SERVICE ONLINE on VirGL. Actual runti
 The 08.4c user run at 11102ac confirmed persistent context creation/destruction and two successful green render-target readbacks. ADD4 returned -95 before shader submission. Static review found that the five compute-related offsets were each four bytes early. The v1 prefix is 308 bytes, followed by 21 32-bit words before capability_bits. Correct offsets in the capset payload (excluding the 24-byte VirtIO reply header): capability_bits 392, max_shader_buffer_frag_compute 432, max_compute_work_group_invocations 452, max_compute_grid_size 460, max_compute_block_size 472. Optional 64-byte renderer string starts at 696. Each field read is bounded by the actual response length; missing v2 fields cannot authorize compute. The renderer string is reported only when its whole field is present and sanitized to printable ASCII. Older hosts may not report a name. The compute and memory-barrier flags, nonzero SSBO and workgroup limits remain mandatory; no bypass.
 
 The gpufeatures command now reports capset ID/version/length, host-reported renderer, GLSL level, raw capability flags, SSBO count, workgroup invocations and grid/block dimensions. Full details also go to debugcon, including individual compute/barrier flags and eligibility. ADD4 capability rejection emits the same diagnostics followed by AETHER GPU COMPUTE CAPABILITIES REJECTED. This fixes a definite parser defect, but does not establish that the current host actually supports the shader. Use gpufeatures, gpuclear, gpuadd 1 2 3 4 5 6 7 8, gpu. Expected ADD4 output 6 8 10 12 and AETHER GPU COMPUTE SHADER ADD4 READBACK PASS only after verified renderer readback. The renderer name is host-reported, not independent evidence of physical GPU execution. No shader/ABI, bootloader, application, or CPU scheduler changes; no new tests or author-side build/run.
+
+
+## STAGE 08.4d–08.4g — persistent tensor service and deferred GPU queue (first bounded implementation)
+
+User runtime at 6248278 confirmed the corrected VirGL2 capset parser: host-reported NVIDIA GeForce RTX 2080 SUPER, GLSL 460, capset 2/version 2/1408 bytes, flags 0x5ef7fbff, 16 compute SSBOs, 1024 maximum workgroup invocations. Green texture clear and fixed ADD4 returned correct readbacks. DNS timed out in that run. Preserve working single virtio-vga-gl, -vga none, SDL gl=core configuration.
+
+New gpu_tensor module uses eight independent permanently reserved DMA32 pages (32 KiB total), verified contiguous at driver initialization. One managed GPU buffer per process slot, including trusted terminal slot 0. Each buffer is 48..4096 bytes, 4-byte aligned size; one dedicated persistent VirGL context and R8 shader-buffer resource with separate ID ranges. Creation is capability gated, initializes backing to zero and performs a fenced upload. Context/resource/backing survive repeated operations; each fixed shader is created once and cached in that context. Destroy context, detach backing, unref resource and clear page on successful close or process reaping. On transport error device/backing are quarantined instead of reusing uncertain ownership. No raw user DMA, arbitrary shader text, physical addresses, or foreign handle access.
+
+Four fixed operations (row-major for matrix):
+1. UINT32 2x2 matrix multiplication, modulo 2^32.
+2. FP32 2x2 matrix multiplication.
+3. FP32 four-lane addition.
+4. FP32 four-lane multiplication.
+All use the first 48 bytes of the persistent buffer: A at 0..16, B at 16..32, output at 32..48. Two input vector loads, fixed TGSI arithmetic/swizzles, four-lane store, barrier, fenced transfer and readback. Shader creation and dispatch are separate bounded submissions. Integer result compared against exact modular CPU reference. FP32 accepts finite IEEE-754 binary32 input; exact integer-valued input in [-2048,2048] has an exact integer-computed FP32 reference. Other finite FP32 inputs receive a readback/finite-output check, not an independent numerical oracle. Nonfinite output outside the exact subset is rejected. Output is seeded and guest result lanes poisoned before readback; actual GPU-produced values returned, never CPU fallback. A mismatch fails the job and disables further operations on that buffer until closed. GPU_INFO backend bit now denotes successful verified readback of any supported compute operation. No model inference, arbitrary matrix dimensions, batching, FP16/quantized kernels, or VRAM allocator.
+
+New APP-capability ABI:
+52 TENSOR_BUFFER_CREATE(bytes) -> positive buffer handle.
+53 TENSOR_BUFFER_WRITE(handle,offset,src_ptr,bytes) -> bytes written, fenced upload.
+54 TENSOR_BUFFER_READ(handle,offset,dst_ptr,bytes) -> bytes copied from coherent backing after completed transfer.
+55 TENSOR_SUBMIT(buffer_handle,op) -> positive job handle, queued (no shader dispatch in submit).
+56 TENSOR_STATUS(job_handle) -> 1 queued, 2 running, 3 complete, 4 failed.
+57 TENSOR_COLLECT(job_handle,dst_ptr,capacity) -> 16 output bytes; -11 pending, -90 insufficient output, -14 bad pointer; consumes result or failed-job errno.
+58 TENSOR_CANCEL(job_handle) -> 0 for queued/completed/failed, -16 if running.
+59 TENSOR_BUFFER_CLOSE(handle) -> 0, -16 if queued/running.
+Owner PID and slot validated. One outstanding job per buffer; upload/read/re-submit blocked until collect/cancel. Handles monotonic, no retained user pointer. Queue is round-robin across slots, one job serviced per BSP idle iteration. At a scheduler boundary pending work can select idle even when user tasks remain runnable; actual device commands never issued in timer interrupt. The application submit/collect API is asynchronous; current backend still serializes and polls each fence with BSP IF=0. No multiple outstanding hardware command chains, preemptible GPU jobs, independent completion IRQ or GPU/CPU overlap guarantee. Process exit reaping discards queued jobs and closes the buffer. Failed device leaves permanently reserved backing untouched.
+
+Shell commands (type separately):
+gpubuf
+gpumat 1 2 3 4 5 6 7 8
+gpujobs
+gpufmat 1 2 3 4 5 6 7 8
+gpujobs
+gpufadd 1 2 3 4 5 6 7 8
+gpujobs
+gpufmul 1 2 3 4 5 6 7 8
+gpujobs
+gputensor
+gpubufclose
+
+Expected matrices [19 22; 43 50], vectors [6 8 10 12] and [5 12 21 32], exact reference match for each. gputensor shows same shell buffer handle, 4 cached shaders, completed job count 4 for this sequence. Repeat a completed operation to exercise shader reuse; no second buffer allocation required. FP32 shell accepts decimal integers [-2048,2048] or raw finite hex bits prefixed 0x; integral results displayed decimal, nonintegral bits hexadecimal. gpucancel discards outstanding queued/result state. If gpujobs returns pending, retry after service. Boot marker AETHER GPU TENSOR QUEUE SERVICE ONLINE indicates available service, not execution. Actual job markers include AETHER GPU PERSISTENT TENSOR BUFFER CREATED, AETHER GPU TENSOR JOB QUEUED, AETHER GPU TENSOR SHADER CACHED, AETHER GPU UINT32 MATMUL2 READBACK PASS, AETHER GPU FP32 MATMUL2 READBACK PASS, AETHER GPU FP32 ADD4 READBACK PASS, AETHER GPU FP32 MUL4 READBACK PASS, AETHER GPU TENSOR EXACT REFERENCE PASS, AETHER GPU TENSOR JOB COMPLETED, AETHER GPU PERSISTENT TENSOR BUFFER RELEASED. Numerical/readback and queue runtime acceptance pending. Old scratch ADD4, compositor, loader and PANEL ABI preserved. No author-side compilation, execution or new test infrastructure.
