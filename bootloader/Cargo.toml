@@ -1,0 +1,9 @@
+[package]
+name = "aether-bootloader"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[dependencies]
+uefi = { version = "=0.41.0", default-features = false, features = ["panic_handler"] }
