@@ -158,7 +158,7 @@ fn execute(s:&mut Scene){
     s.command_len=0;refresh(s);
     let c=command.bytes();
     if c==b"clear"{s.lines=[Line::EMPTY;12];s.line_count=0;}
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  dot ap 1 2 3 4  jobs  jobcancel");}
     else if c==b"version"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
     else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);}
@@ -167,6 +167,37 @@ fn execute(s:&mut Scene){
         say(s,if s.net.level>=3{b"IPv4: 10.0.2.15 / E1000E NAT"}else{b"IPv4: not assigned"});
         say(s,if s.net.dns_failed{b"DNS: failed"}else if s.net.level>=5{b"DNS: A answer"}else{b"DNS: pending"});
     }
+    else if c==b"cpu"{
+        let (ap,bsp_jobs,ap_jobs)=crate::work::cpu_status();
+        say(s,if ap{b"CPU 0 BSP + CPU 1 AP: online"}else{b"CPU 0 BSP: online / AP unavailable"});
+        let mut l=Line::EMPTY;let _=write!(l,"Completed jobs: BSP {} / AP {}",bsp_jobs,ap_jobs);push(s,l);
+    }
+    else if let Some(args)=c.strip_prefix(b"dot "){
+        let res=(||->Result<u64,i64>{
+            let raw=core::str::from_utf8(args).map_err(|_|-22i64)?;
+            let mut words=raw.split_ascii_whitespace();
+            let affinity=match words.next(){Some("bsp")=>0,Some("ap")=>1,Some("auto")=>2,_=>return Err(-22)};
+            let mut values=[0i16;32];let mut len=0;
+            for word in words{
+                if len==values.len(){return Err(-22);}
+                values[len]=word.parse::<i16>().map_err(|_|-22i64)?;len+=1;
+            }
+            crate::work::shell_dot(affinity,&values[..len])
+        })();
+        let mut l=Line::EMPTY;
+        match res{Ok(h)=>{let _=write!(l,"Queued job {}. Type jobs.",h);}
+            Err(e)=>{let _=write!(l,"Compute errno {}",e);}}
+        push(s,l);
+    }
+    else if c==b"jobs"{
+        match crate::work::shell_result(){
+            Ok(Some((h,cpu,value)))=>{let mut l=Line::EMPTY;let _=write!(l,"Job {} CPU {} = {}",h,cpu,value);push(s,l);}
+            Ok(None)=>say(s,b"No shell job"),
+            Err(-11)=>say(s,b"Compute job pending"),
+            Err(_)=>say(s,b"Compute job failed"),
+        }
+    }
+    else if c==b"jobcancel"{crate::work::shell_cancel();say(s,b"Shell job cancelled");}
     else if c==b"ls"||c==b"ls /"{say(s,b"/bin  /tmp  /ipc  /disk");}
     else if let Some(arg)=c.strip_prefix(b"ls "){
         let mut entries=[DesktopEntry::EMPTY;16];
