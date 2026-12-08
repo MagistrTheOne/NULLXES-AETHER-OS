@@ -85,6 +85,7 @@ fn push(s:&mut State,id:usize,event:[u32;4]){
     m.events[(m.head+m.len)%EVENTS]=event;m.len+=1;
     scheduler::wake_all(key(id));
 }
+pub(crate) fn has_focus()->bool{let _g=IrqGuard::new();state().focus!=0}
 pub(crate) fn defocus(){let _g=IrqGuard::new();let s=state();if s.focus!=0{s.focus=0;changed();}}
 /// Hit test in the same ordering as paint. Only focused app receives keys.
 pub(crate) fn click(d:Display,x:i32,y:i32)->bool{
