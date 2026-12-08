@@ -23,7 +23,7 @@ struct Scene{
     windows:[Window;3],x:i32,y:i32,buttons:u8,drag:bool,online:bool,first_input:bool,
     net:crate::net::Status,net_open:bool,wifi:[u8;32],wifi_len:usize,
     mount:usize,cwd:[u8;64],cwd_len:usize,gui_gen:u64,entries:[DesktopEntry;16],count:usize,selected:usize,preview:Line,
-    lines:[Line;12],line_count:usize,command:[u8;64],command_len:usize,
+    lines:[Line;12],line_count:usize,command:[u8;96],command_len:usize,
     clipboard:crate::clipboard::Clipboard,
     last_refresh:u64,free:u64,ticks:u64,
 }
@@ -32,7 +32,7 @@ static SCENE:Global=Global(UnsafeCell::new(Scene{
     windows:[window(0),window(1),window(2)],x:0,y:0,buttons:0,drag:false,online:false,first_input:false,
     net:crate::net::Status{level:0,dns_failed:false},net_open:false,wifi:[0;32],wifi_len:0,
     mount:0,cwd:[0;64],cwd_len:0,gui_gen:0,entries:[DesktopEntry::EMPTY;16],count:0,selected:usize::MAX,preview:Line::EMPTY,
-    lines:[Line::EMPTY;12],line_count:0,command:[0;64],command_len:0,last_refresh:0,free:0,ticks:0,
+    lines:[Line::EMPTY;12],line_count:0,command:[0;96],command_len:0,last_refresh:0,free:0,ticks:0,
     clipboard:crate::clipboard::Clipboard::new(),
 }));
 fn rect(x:i32,y:i32,w:i32,h:i32)->Rect{Rect{x,y,w,h}}
@@ -155,7 +155,8 @@ fn preview(s:&mut Scene,i:usize){
     }
 }
 fn append_clip(s:&mut Scene,v:crate::clipboard::Text){
-    let n=v.len.min(s.command.len()-s.command_len);
+    if v.len>s.command.len()-s.command_len{say(s,b"Clipboard does not fit command buffer");return;}
+    let n=v.len;
     s.command[s.command_len..s.command_len+n].copy_from_slice(&v.bytes[..n]);
     s.command_len+=n;
     if n!=0{debug::write(b"AETHER TERMINAL CLIPBOARD PASTE\n");}
@@ -330,8 +331,11 @@ fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
             let rows=((r.h-102).max(0)/20)as usize;
             let first=s.line_count.saturating_sub(rows);
             for (i,l) in s.lines[first..s.line_count].iter().enumerate(){d.text(r.x+16,r.y+60+i as i32*20,l.bytes(),2,TEXT,inner);}
-            let y=r.y+r.h-34;d.text(r.x+16,y,b"$",2,LIGHT,inner);d.text(r.x+34,y,&s.command[..s.command_len],2,TEXT,inner);
-            let cx=r.x+34+s.command_len as i32*12;d.fill(rect(cx,y+14,10,2),inner,LIGHT);
+            let y=r.y+r.h-34;d.text(r.x+16,y,b"$",2,LIGHT,inner);
+            let visible=((r.w-54).max(12)/12)as usize;
+            let first=s.command_len.saturating_sub(visible.saturating_sub(1));
+            d.text(r.x+34,y,&s.command[first..s.command_len],2,TEXT,inner);
+            let cx=r.x+34+(s.command_len-first)as i32*12;d.fill(rect(cx,y+14,10,2),inner,LIGHT);
         }
     }
 }
