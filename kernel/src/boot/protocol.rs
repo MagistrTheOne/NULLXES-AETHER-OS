@@ -41,18 +41,34 @@ const _: () = {
 };
 
 /// # Safety
-/// If non-null and aligned, the pointer must address a readable, initialized
-/// 104-byte allocation that the loader leaves immutable during validation.
+/// If the pointer passes the numerical checks, the loader must have mapped
+/// a readable, initialized BootInfo page and kept it immutable.
 pub(crate) unsafe fn validate(ptr: *const AetherBootInfo) -> bool {
-    if ptr.is_null() || !ptr.is_aligned() {
+    const PAGE: usize = 4096;
+    const LOWER_CANONICAL_END: usize = 1 << 47;
+    const PHYSICAL_END: u64 = 1 << 52;
+    let address = ptr.addr();
+    if address == 0 || address & (PAGE - 1) != 0
+        || address.checked_add(size_of::<AetherBootInfo>()).is_none_or(|end| end > LOWER_CANONICAL_END)
+    {
         return false;
     }
     // SAFETY: Alignment was checked and the remaining requirements are
     // guaranteed by the loader. All fields are fixed-width integers.
     let info = unsafe { &*ptr };
+    let stride = u64::from(info.memory_descriptor_stride);
+    let map_end = info.memory_descriptor_count.checked_mul(stride)
+        .and_then(|bytes| info.memory_map_address.checked_add(bytes));
     info.magic == MAGIC
         && info.protocol_version == VERSION
         && info.structure_size == size_of::<AetherBootInfo>() as u32
         && info.validity & VALID_FINAL_MEMORY_MAP != 0
         && info.validity & VALID_PRELIMINARY_MEMORY_MAP == 0
+        && info.memory_map_address != 0
+        && info.memory_map_address & (PAGE as u64 - 1) == 0
+        && info.memory_descriptor_count != 0
+        && stride >= 40
+        && stride % 8 == 0
+        && info.memory_descriptor_version == 1
+        && map_end.is_some_and(|end| end <= PHYSICAL_END)
 }

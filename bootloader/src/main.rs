@@ -7,7 +7,9 @@ mod graphics;
 mod handoff;
 mod kernel_loader;
 mod memory;
+mod paging;
 mod screen;
+mod transition;
 
 use boot_protocol::{
     AetherBootInfo, CAP_GOP, PIXEL_BGR, PIXEL_BITMASK, PIXEL_BLT_ONLY, PIXEL_RGB, VALID_DISPLAY_MODE,
@@ -38,9 +40,6 @@ fn main() -> Status {
         }
         Err(error) => Err(DiscoveryError::Firmware(error.status())),
     };
-    if let Some(kernel) = &mut preparation.kernel {
-        kernel.store_boot_info(boot_info);
-    }
     if matches!(&graphics, Ok(true)) {
         preparation.report_to_serial();
     } else if text_fallback(&discovery, &boot_info, &graphics, &preparation).is_err() {
@@ -58,6 +57,21 @@ fn main() -> Status {
             }
         }
     });
+
+    if input.is_ok() {
+        if let Some(kernel) = preparation.kernel.take() {
+            // Free the obsolete preliminary map before preparing the final
+            // snapshot. The final BootInfo replaces its address and flag.
+            drop(snapshot);
+            return match handoff::start(kernel, boot_info) {
+                Err(error) => {
+                    handoff::report_pre_exit_failure(error.status());
+                    error.status()
+                }
+                Ok(never) => match never {},
+            };
+        }
+    }
 
     match input {
         Ok(()) => match discovery {
@@ -169,6 +183,10 @@ fn text_fallback(
         preparation.report(console)?;
         writeln!(console, "\nBOOT PROTOCOL VERSION: {}", boot_info.protocol_version)?;
         writeln!(console, "BOOT PROTOCOL FOUNDATION READY")?;
-        writeln!(console, "PRESS ENTER TO RETURN TO UEFI")
+        if preparation.kernel.is_some() {
+            writeln!(console, "PRESS ENTER TO START AETHER KERNEL")
+        } else {
+            writeln!(console, "PRESS ENTER TO RETURN TO UEFI")
+        }
     })
 }

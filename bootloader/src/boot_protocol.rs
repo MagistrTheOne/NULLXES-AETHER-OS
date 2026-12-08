@@ -8,7 +8,7 @@ pub(crate) const VERSION: u32 = 1;
 pub(crate) const CAP_GOP: u64 = 1 << 0;
 pub(crate) const CAP_LINEAR_FRAMEBUFFER: u64 = 1 << 1;
 
-// Bit 0 is assigned to the final memory map. Stage 03.1 leaves it clear.
+pub(crate) const VALID_FINAL_MEMORY_MAP: u64 = 1 << 0;
 pub(crate) const VALID_DISPLAY_MODE: u64 = 1 << 1;
 pub(crate) const VALID_FRAMEBUFFER: u64 = 1 << 2;
 pub(crate) const VALID_PRELIMINARY_MEMORY_MAP: u64 = 1 << 3;

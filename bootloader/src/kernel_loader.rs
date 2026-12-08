@@ -10,16 +10,16 @@ use uefi::{Status, cstr16};
 const PAGE_BYTES: usize = PAGE as usize;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const STACK_PAGES: usize = 16;
-const GUARD_PAGES: usize = 1;
+pub(crate) const GUARD_PAGES: usize = 1;
 
-struct Pages {
-    base: NonNull<u8>,
+pub(crate) struct Pages {
+    pub(crate) base: NonNull<u8>,
     count: usize,
-    bytes: usize,
+    pub(crate) bytes: usize,
 }
 
 impl Pages {
-    fn allocate(count: usize, kind: MemoryType) -> uefi::Result<Self> {
+    pub(crate) fn allocate(count: usize, kind: MemoryType) -> uefi::Result<Self> {
         let bytes = count.checked_mul(PAGE_BYTES).ok_or(Status::BAD_BUFFER_SIZE)?;
         if bytes == 0 || bytes > isize::MAX as usize {
             return Err(Status::BAD_BUFFER_SIZE.into());
@@ -37,7 +37,7 @@ impl Pages {
         Ok(allocation)
     }
 
-    fn address(&self) -> u64 {
+    pub(crate) fn address(&self) -> u64 {
         self.base.as_ptr().addr() as u64
     }
 
@@ -46,7 +46,7 @@ impl Pages {
         unsafe { slice::from_raw_parts(self.base.as_ptr(), self.bytes) }
     }
 
-    fn bytes_mut(&mut self) -> &mut [u8] {
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: The full range is initialized and exclusively borrowed.
         unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.bytes) }
     }
@@ -55,29 +55,29 @@ impl Pages {
 impl Drop for Pages {
     fn drop(&mut self) {
         // SAFETY: The original allocation has one owner and Boot Services
-        // stay active through all Stage 03.1 drops.
+        // stay active on paths that drop these allocations.
         let _ = unsafe { boot::free_pages(self.base, self.count) };
     }
 }
 
-struct LoadedSegment {
-    pages: Pages,
-    virtual_page: u64,
-    flags: u32,
+pub(crate) struct LoadedSegment {
+    pub(crate) pages: Pages,
+    pub(crate) virtual_page: u64,
+    pub(crate) flags: u32,
 }
 
 pub(crate) struct PreparedKernel {
-    segments: [Option<LoadedSegment>; MAX_SEGMENTS],
-    entry: u64,
-    stack: Pages,
-    boot_info: Pages,
+    pub(crate) segments: [Option<LoadedSegment>; MAX_SEGMENTS],
+    pub(crate) entry: u64,
+    pub(crate) stack: Pages,
+    pub(crate) boot_info: Pages,
 }
 
 impl PreparedKernel {
     pub(crate) fn store_boot_info(&mut self, info: AetherBootInfo) {
         // SAFETY: The dedicated writable allocation is page-aligned, large
         // enough for the fixed-size ABI, and exclusively borrowed.
-        unsafe { self.boot_info.base.cast::<AetherBootInfo>().as_ptr().write(info) };
+        unsafe { self.boot_info.base.cast::<AetherBootInfo>().as_ptr().write_volatile(info) };
     }
 }
 
