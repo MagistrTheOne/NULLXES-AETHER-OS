@@ -13,6 +13,7 @@ mod runtime;
 mod scheduler;
 mod sync;
 mod timer;
+mod user;
 
 use boot::protocol::AetherBootInfo;
 
@@ -72,6 +73,12 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
     debug::write(b"AETHER EXCEPTION IDT ONLINE\n");
     if let Err(reason) = runtime::validate(&mut mapper) {
         debug::write(b"AETHER RUNTIME VALIDATION FAILED: ");
+        debug::write(reason.as_bytes());
+        debug::write(b"\n");
+        unsafe { cpu::halt_forever() }
+    }
+    if let Err(reason) = user::validate(&mut mapper) {
+        debug::write(b"AETHER RING3 SETUP FAILED: ");
         debug::write(reason.as_bytes());
         debug::write(b"\n");
         unsafe { cpu::halt_forever() }

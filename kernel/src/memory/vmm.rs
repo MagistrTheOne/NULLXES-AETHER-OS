@@ -108,6 +108,52 @@ impl Mapper {
         }
         Ok(value & ADDR)
     }
+
+    // Dedicated user region in an otherwise unused PML4 slot. Never promote
+    // existing supervisor paths. All user leaves are W^X.
+    pub(crate) fn map_user_page(&mut self, va: u64) -> Result<(), &'static str> {
+        if va < crate::user::USER_BASE || va >= crate::user::USER_BASE + 0x20_0000
+            || va & (PAGE - 1) != 0 { return Err("invalid user VA"); }
+        let mut table = self.root;
+        for shift in [39, 30, 21] {
+            let i = slot(va, shift);
+            let mut value = unsafe { Self::read(table, i) };
+            if value & P == 0 {
+                value = self.new_table()? | P | RW | 4;
+                unsafe { Self::write(table, i, value) };
+            } else if value & (HUGE | 4) != 4 { return Err("supervisor path conflict"); }
+            table = value & ADDR;
+            if !self.inside(table) { return Err("foreign user table"); }
+        }
+        let i = slot(va, 12);
+        if unsafe { Self::read(table, i) } & P != 0 { return Err("user VA occupied"); }
+        let pa = memory::allocate_frame().ok_or("user frame exhausted")?;
+        unsafe {
+            Self::write(table, i, pa | P | RW | 4 | NX);
+            asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+            ptr::write_bytes(va as *mut u8, 0, PAGE as usize);
+        }
+        Ok(())
+    }
+    pub(crate) fn seal_user_code(&mut self, va: u64) -> Result<(), &'static str> {
+        if va != crate::user::USER_BASE { return Err("not user code"); }
+        let mut table = self.root;
+        for shift in [39, 30, 21] {
+            let value = unsafe { Self::read(table, slot(va, shift)) };
+            if value & (P | 4 | HUGE) != P | 4 { return Err("invalid user path"); }
+            table = value & ADDR;
+            if !self.inside(table) { return Err("foreign user table"); }
+        }
+        let i = slot(va, 12);
+        let value = unsafe { Self::read(table, i) };
+        if value & (P | RW | 4 | NX) != P | RW | 4 | NX { return Err("invalid code staging"); }
+        unsafe {
+            Self::write(table, i, (value & ADDR) | P | 4);
+            asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+        }
+        Ok(())
+    }
+
     pub(crate) fn map_heap(&mut self) -> Result<(), &'static str> {
         for i in 0..HEAP_PAGES {
             let pa = memory::allocate_frame().ok_or("out of physical frames")?;
