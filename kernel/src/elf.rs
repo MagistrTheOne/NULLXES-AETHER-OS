@@ -2,8 +2,7 @@
 use crate::{memory::vmm::{Mapper, AddressSpace}, user::USER_BASE};
 const PAGE: u64 = 4096;
 const END: u64 = USER_BASE + 0x20_0000;
-const STACK_START: u64 = END - 4 * PAGE;
-const GUARD: u64 = STACK_START - PAGE;
+const STACK_PAGES:u64=4;
 pub(crate) struct Loaded { pub space: AddressSpace, pub entry: u64, pub stack: u64 }
 fn u16at(b: &[u8], p: usize) -> u16 { u16::from_le_bytes([b[p], b[p+1]]) }
 fn u32at(b: &[u8], p: usize) -> u32 { u32::from_le_bytes(b[p..p+4].try_into().unwrap()) }
@@ -12,7 +11,23 @@ fn u64at(b: &[u8], p: usize) -> u64 { u64::from_le_bytes(b[p..p+8].try_into().un
 struct Segment { offset: u64, va: u64, file: u64, mem: u64, flags: u32 }
 const EMPTY: Segment = Segment { offset: 0, va: 0, file: 0, mem: 0, flags: 0 };
 
-pub(crate) fn load(mapper: &mut Mapper, bytes: &[u8]) -> Result<Loaded, &'static str> {
+pub(crate) fn load(mapper:&mut Mapper,bytes:&[u8])->Result<Loaded,&'static str>{
+    load_at(mapper,bytes,END)
+}
+pub(crate) fn load_disk(mapper:&mut Mapper,bytes:&[u8])->Result<Loaded,&'static str>{
+    let mut top=END;
+    if crate::cpu::instructions::cpuid(1,0).ecx&(1<<30)!=0{
+        for _ in 0..10{
+            let value:u64;let ok:u8;
+            unsafe{core::arch::asm!("rdrand {v}","setc {ok}",v=out(reg)value,ok=out(reg_byte)ok,options(nostack));}
+            if ok!=0{top=END-(value&15)*PAGE;break;}
+        }
+    }
+    load_at(mapper,bytes,top)
+}
+fn load_at(mapper:&mut Mapper,bytes:&[u8],stack_top:u64)->Result<Loaded,&'static str>{
+    let stack_start=stack_top-STACK_PAGES*PAGE;
+    let guard=stack_start-PAGE;
     if bytes.len() < 64 || &bytes[..7] != b"\x7fELF\x02\x01\x01" ||
         u16at(bytes, 16) != 2 || u16at(bytes, 18) != 62 || u32at(bytes, 20) != 1 ||
         u16at(bytes, 52) != 64 || u16at(bytes, 54) != 56 {
@@ -43,7 +58,7 @@ pub(crate) fn load(mapper: &mut Mapper, bytes: &[u8]) -> Result<Loaded, &'static
         let file_end = seg.offset.checked_add(seg.file).ok_or("ELF file overflow")?;
         if flags & !7 != 0 || flags & 4 == 0 || flags & 3 == 3 ||
             seg.mem == 0 || seg.file > seg.mem || file_end > bytes.len() as u64 ||
-            seg.va < USER_BASE || end > GUARD || seg.va & (PAGE-1) != 0 ||
+            seg.va < USER_BASE || end > guard || seg.va & (PAGE-1) != 0 ||
             seg.offset & (PAGE-1) != 0 || align != PAGE {
             return Err("ELF segment bounds, alignment or W+X");
         }
@@ -70,11 +85,11 @@ pub(crate) fn load(mapper: &mut Mapper, bytes: &[u8]) -> Result<Loaded, &'static
                 mapper.populate_permissions(&mut space, seg.va + delta, data, seg.flags & 2 != 0, seg.flags & 1 != 0)?;
             }
         }
-        for va in (STACK_START..END).step_by(PAGE as usize) {
+        for va in (stack_start..stack_top).step_by(PAGE as usize) {
             mapper.populate(&mut space, va, &[], false)?;
         }
         Ok(())
     })();
     if let Err(e) = result { mapper.destroy_space(space)?; return Err(e); }
-    Ok(Loaded { space, entry, stack: END - 16 })
+    Ok(Loaded { space, entry, stack: stack_top - 16 })
 }
