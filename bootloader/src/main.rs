@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod acpi;
 mod boot_protocol;
 mod elf;
 mod graphics;
@@ -36,6 +37,7 @@ fn main() -> Status {
     let discovery = match &snapshot {
         Ok(map) => {
             map.publish_preliminary(&mut boot_info);
+            let _ = acpi::discover(map, &mut boot_info);
             memory::summarize(map)
         }
         Err(error) => Err(DiscoveryError::Firmware(error.status())),
