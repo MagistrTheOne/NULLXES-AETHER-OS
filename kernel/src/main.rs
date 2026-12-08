@@ -17,6 +17,7 @@ mod security;
 mod usercopy;
 mod smp;
 mod ap;
+mod work;
 mod compositor;
 mod io;
 mod pci;
@@ -127,6 +128,7 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
         unsafe{cpu::halt_forever();}
     }
     ap::initialize(info,&mut mapper);
+    work::initialize();
     process::initialize(mapper);
     if let Err(reason) = drivers::initialize() {
         debug::write(b"AETHER DRIVER INIT FAILED: ");
