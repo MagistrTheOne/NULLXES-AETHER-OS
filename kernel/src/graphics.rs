@@ -61,6 +61,10 @@ impl Display {
                 unsafe{ptr::write_volatile((self.base as *mut u32).add(y as usize*self.pitch+x as usize),pixel);}
             }
         }
+        // Optional second scanout. Backbuffer has a single idle-thread owner.
+        // No renderer mutates BACK until this synchronous call returns.
+        let pixels=unsafe{core::slice::from_raw_parts(p,self.width as usize*self.height as usize)};
+        crate::gpu::present(pixels,self.width as usize,self.height as usize,r);
     }
     pub(crate) fn text(self,x:i32,y:i32,bytes:&[u8],scale:i32,color:u32,clip:Rect){
         for (i,&b) in bytes.iter().enumerate() {
