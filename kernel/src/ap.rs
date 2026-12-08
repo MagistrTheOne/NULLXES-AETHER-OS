@@ -9,6 +9,7 @@ const STACK:usize=64*1024;
 const IST:usize=16*1024;
 const IPI:u32=0xf0;
 const TIMER:u32=0xf1;
+const TLB:u32=0xf2;
 const SPURIOUS:u32=0xff;
 const MASK:u32=1<<16;
 const CODE32:u64=0x00cf_9b00_0000_ffff;
@@ -41,6 +42,8 @@ static AETHER_AP_STATE:AtomicU32=AtomicU32::new(0);
 static AETHER_AP_IPI_COUNT:AtomicU64=AtomicU64::new(0);
 #[unsafe(no_mangle)]
 static AETHER_AP_TIMER_COUNT:AtomicU64=AtomicU64::new(0);
+#[unsafe(no_mangle)]
+static AETHER_AP_TLB_ACK:AtomicU64=AtomicU64::new(0);
 static APIC_ID:AtomicU32=AtomicU32::new(u32::MAX);
 static WORK_READY:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 static APIC_BASE:AtomicU64=AtomicU64::new(0);
@@ -56,6 +59,7 @@ unsafe extern "sysv64"{
     fn aether_ap_fatal()->!;
     fn aether_ap_ipi();
     fn aether_ap_timer();
+    fn aether_ap_tlb();
     fn aether_ap_spurious();
 }
 global_asm!(r#"
@@ -144,6 +148,16 @@ aether_ap_ipi:
 aether_ap_timer:
     push rax
     lock inc qword ptr [rip+AETHER_AP_TIMER_COUNT]
+    mov eax, 0x530000b0
+    mov dword ptr [rax], 0
+    pop rax
+    iretq
+.globl aether_ap_tlb
+aether_ap_tlb:
+    push rax
+    mov rax, cr3
+    mov cr3, rax
+    lock inc qword ptr [rip+AETHER_AP_TLB_ACK]
     mov eax, 0x530000b0
     mov dword ptr [rax], 0
     pop rax
@@ -238,6 +252,7 @@ fn descriptors()->bool{
             let gate=match i{
                 0xf0=>Gate::new(aether_ap_ipi as *const ()as u64,0),
                 0xf1=>Gate::new(aether_ap_timer as *const ()as u64,0),
+                0xf2=>Gate::new(aether_ap_tlb as *const ()as u64,0),
                 0xff=>Gate::new(aether_ap_spurious as *const ()as u64,0),
                 2|8=>Gate::new(aether_ap_fatal as *const ()as u64,2),
                 _=>Gate::new(aether_ap_fatal as *const ()as u64,1),
@@ -347,6 +362,15 @@ fn launch(info:&AetherBootInfo,mapper:&mut Mapper)->Result<(),&'static str>{
     debug::write(b"AETHER BSP TO AP IPI PASS\n");
     if !wait_for(||AETHER_AP_TIMER_COUNT.load(Ordering::Acquire)!=0)?{return Err("AP local timer timeout");}
     debug::write(b"AETHER AP LOCAL TIMER INTERRUPT PASS\n");
+    // Real permission revocation in the shared kernel root. AP never
+    // returns to its trampoline; do not free or reuse the reserved pages.
+    mapper.retire_ap_code(info.ap_bootstrap_base)?;
+    let before=AETHER_AP_TLB_ACK.load(Ordering::Acquire);
+    fence(Ordering::SeqCst);
+    send(id,0x4000|TLB)?;
+    if !wait_for(||AETHER_AP_TLB_ACK.load(Ordering::Acquire)!=before)?{return Err("AP TLB acknowledgement timeout");}
+    debug::write(b"AETHER CROSS CORE KERNEL TLB SHOOTDOWN PASS\n");
+    debug::write(b"AETHER AP TRAMPOLINE RETIRED RO NX\n");
     if AETHER_AP_STATE.load(Ordering::Acquire)!=1{return Err("AP left ready state");}
     debug::write(b"AETHER SMP TWO CPU RUNTIME ONLINE\n");
     Ok(())
