@@ -153,6 +153,24 @@ impl Mapper {
         unsafe{Self::write(table,i,0);asm!("invlpg [{}]",in(reg)va,options(nostack,preserves_flags));}
         Ok(())
     }
+    /// Seal the dedicated low AP trampoline page before the first SIPI.
+    /// No writable/executable alias is installed. Keep it reserved forever.
+    pub(crate) fn seal_ap_code(&mut self,va:u64)->Result<(),&'static str>{
+        if va<PAGE||va>0xfe000||va&4095!=0||
+            (unsafe{read_cr3()}&ADDR)!=self.root||crate::cpu::instructions::read_rflags()&0x200!=0{
+            return Err("AP code page contract");
+        }
+        let mut table=self.root;
+        for shift in [39,30,21]{
+            let entry=unsafe{Self::read(table,slot(va,shift))};
+            if entry&P==0||entry&(HUGE|4)!=0{return Err("AP code ancestor");}
+            table=entry&ADDR;if !self.inside(table){return Err("AP code table");}
+        }
+        let i=slot(va,12);let entry=unsafe{Self::read(table,i)};
+        if entry&ADDR!=va||entry&(P|RW|NX|4)!=(P|RW|NX){return Err("AP code leaf");}
+        unsafe{Self::write(table,i,entry&!(RW|NX));asm!("invlpg [{}]",in(reg)va,options(nostack,preserves_flags));}
+        Ok(())
+    }
     pub(crate) fn map_heap(&mut self) -> Result<(), &'static str> {
         for i in 0..HEAP_PAGES {
             let pa = memory::allocate_frame().ok_or("out of physical frames")?;
