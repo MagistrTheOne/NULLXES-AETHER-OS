@@ -8,6 +8,7 @@ mod debug;
 mod interrupts;
 mod memory;
 mod panic;
+mod runtime;
 
 use boot::protocol::AetherBootInfo;
 
@@ -65,6 +66,12 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
     // SAFETY: loader GDT/TSS and IST1/IST2 remain valid, BSP IF=0.
     unsafe { interrupts::initialize() };
     debug::write(b"AETHER EXCEPTION IDT ONLINE\n");
+    if let Err(reason) = runtime::validate(&mut mapper) {
+        debug::write(b"AETHER RUNTIME VALIDATION FAILED: ");
+        debug::write(reason.as_bytes());
+        debug::write(b"\n");
+        unsafe { cpu::halt_forever() }
+    }
     // Maskable interrupts intentionally remain disabled.
     unsafe { cpu::halt_forever() }
 }

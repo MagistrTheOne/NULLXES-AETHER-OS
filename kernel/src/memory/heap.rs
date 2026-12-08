@@ -30,3 +30,12 @@ unsafe impl GlobalAlloc for Bump {
     }
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
 }
+
+
+/// Allocate a diagnostic block using the installed global bump allocator.
+/// # Safety
+/// Only call after VMM maps the heap, on the single BSP with IF=0.
+pub(crate) unsafe fn allocate_probe(layout: Layout) -> *mut u8 {
+    // SAFETY: caller upholds allocator's early single-BSP contract.
+    unsafe { core::alloc::GlobalAlloc::alloc(&HEAP, layout) }
+}

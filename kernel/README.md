@@ -143,3 +143,26 @@ AETHER KERNEL HEAP ONLINE
 AETHER EXCEPTION IDT ONLINE
 
 Run the existing manual Rust 1.91 kernel build, stage KERNEL.ELF onto the ESP and launch QEMU/OVMF as described above.
+
+
+## STAGE 03.7: runtime validation
+
+After the IDT is installed, the kernel performs a bounded bootstrap diagnostic:
+- PMM: allocate, alignment, free, double-free and invalid-address rejection.
+- VMM: reject duplicate heap mapping, unmap/remap the final unused heap page,
+  reject double unmap, and perform a volatile read/write check.
+- Heap: allocate a 128-byte 64-byte-aligned block through GlobalAlloc and
+  verify its contents. The bump allocation is intentionally not reclaimed.
+- The exception IDT is already installed but exceptions are **not intentionally
+  triggered**: this stage does not prove exception-handler correctness.
+- No IRQ enabling, timer, scheduling, new boot protocol, or bootloader changes.
+
+Expected debugcon output:
+AETHER RUNTIME VALIDATION START
+AETHER PMM ALLOC/FREE PASS
+AETHER VMM MAP/UNMAP PASS
+AETHER HEAP ALLOC/READBACK PASS
+AETHER RUNTIME VALIDATION PASS
+
+This code has not been compiled or executed by the assistant; build and boot
+manually as before.
