@@ -279,6 +279,10 @@ impl Gpu{
         }
     }
 }
+pub(crate) fn tensor_pending()->bool{
+    let _g=IrqGuard::new();
+    (unsafe{&*GPU.0.get()}).as_ref().is_some_and(|g|g.tensor.buffers.iter().any(|b|b.job.state==QUEUED))
+}
 pub(crate) fn tensor_poll(){
     let _g=IrqGuard::new();
     if let Some(g)=(unsafe{&mut*GPU.0.get()}).as_mut(){g.tensor_poll_one();}
