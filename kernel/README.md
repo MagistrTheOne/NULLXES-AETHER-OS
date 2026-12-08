@@ -76,3 +76,54 @@ Get-Item -LiteralPath '.\target\x86_64-unknown-none\release\aether-kernel'
 Контракт исключает `PT_INTERP`, `PT_DYNAMIC` и обработку релокаций
 при загрузке. `ET_DYN` и перенос виртуальной базы не поддерживаются.
 Символы и отладочные секции для запуска не нужны.
+
+
+## STAGE 03.3 — Early Physical Memory Manager
+
+The kernel initializes a conservative single-BSP frame allocator from the **final** UEFI memory map after the successful ExitBootServices handoff.
+
+- Physical frames are 4096 bytes; only addresses below 4 GiB are managed.
+- Only UEFI type 7 (ConventionalMemory) is allocatable.
+- LoaderData (kernel, stack, BootInfo, page tables and final map), ACPI, runtime, MMIO, reserved and unknown memory are never reclaimed.
+- Page zero and the active framebuffer are excluded.
+- The frame allocator uses static bitmaps in kernel BSS, without a heap.
+- allocate_frame returns a physical address, NOT a dereferenceable pointer; a future VMM must map it first.
+- free_frame rejects unowned addresses and double frees.
+- RESERVED counts unavailable frame slots in the 4 GiB aperture, including memory holes; it does not equal the number of UEFI reserved descriptors.
+- BootServicesData is conservatively excluded until a documented ownership protocol is available.
+- No SMP, interrupt-safe allocation, virtual memory management or high memory (>4 GiB) support yet.
+- The current 104-byte AetherBootInfo ABI v1 is unchanged.
+
+### Manual PowerShell 5.1 build
+
+Stop QEMU before copying a new kernel ELF onto the virtual EFI disk.
+
+~~~powershell
+Set-Location -LiteralPath 'D:\NULLXES\NULLXES AETHER-OS\kernel'
+cargo +1.91.0 build --release --target x86_64-unknown-none
+if ($LASTEXITCODE -ne 0) { throw 'Kernel build failed' }
+
+$src = '.\target\x86_64-unknown-none\release\aether-kernel'
+$dest = 'D:\NULLXES\NULLXES AETHER-OS\bootloader\target\esp\EFI\NULLXES\AETHER\KERNEL.ELF'
+Copy-Item -LiteralPath $src -Destination $dest -Force
+if ((Get-FileHash $src).Hash -ne (Get-FileHash $dest).Hash) {
+    throw 'Kernel EFI copy mismatch'
+}
+~~~
+
+Then run the existing STAGE 03.2 QEMU/OVMF command with debugcon port 0xE9, press Enter on KAIRA, and inspect the log.
+
+Expected markers on success:
+
+~~~text
+AETHER KERNEL ONLINE
+AETHER PMM INIT START
+AETHER MEMORY MAP VALID
+AETHER PROTECTED RANGES READY
+AETHER PMM ONLINE
+AETHER PHYSICAL FRAMES FREE: ...
+AETHER PHYSICAL FRAMES RESERVED: ...
+AETHER PHYSICAL FRAMES MANAGED: ...
+~~~
+
+On failure, the kernel emits AETHER PMM INIT FAILED followed by a reason and halts. No build or runtime verification was performed by the assistant.
