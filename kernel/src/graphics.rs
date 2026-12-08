@@ -52,6 +52,17 @@ impl Display {
             }
         }
     }
+    pub(crate) fn blit(self,x:i32,y:i32,w:usize,h:usize,pixels:&[u32],clip:Rect){
+        if w==0||h==0||w>2560||h>1440||w.checked_mul(h)!=Some(pixels.len()){return;}
+        let r=Rect{x,y,w:w as i32,h:h as i32}.intersect(clip).intersect(self.bounds());
+        let p=BACK.0.get().cast::<u32>();
+        for row in r.y..r.y+r.h{
+            for col in r.x..r.x+r.w{
+                let c=pixels[(row-y)as usize*w+(col-x)as usize]&0xffffff;
+                unsafe{p.add(row as usize*self.width as usize+col as usize).write(c);}
+            }
+        }
+    }
     pub(crate) fn present(self,dirty:Rect){
         let r=dirty.intersect(self.bounds());let p=BACK.0.get().cast::<u32>();
         for y in r.y..r.y+r.h {
