@@ -214,9 +214,17 @@ fn schedule(frame: *mut Frame, tick: bool) -> *mut Frame {
             (*core).tasks[old].slice += 1;
             if old != IDLE && (*core).tasks[old].slice < QUANTUM { return frame; }
         }
-        let next = (1..=MAX).map(|n| (old + n) % MAX)
-            .find(|&i| i != IDLE && (*core).tasks[i].state == State::Ready)
-            .unwrap_or_else(|| if old != IDLE && (*core).tasks[old].state == State::Running { old } else { IDLE });
+        // Give the deferred GPU service a scheduling opportunity at a
+        // quantum boundary even if an application busy-polls its job.
+        // Never submit a device command inside the timer interrupt.
+        let next = if old != IDLE && (*core).tasks[IDLE].state == State::Ready
+            && crate::gpu::tensor_pending() {
+            IDLE
+        } else {
+            (1..=MAX).map(|n| (old + n) % MAX)
+                .find(|&i| i != IDLE && (*core).tasks[i].state == State::Ready)
+                .unwrap_or_else(|| if old != IDLE && (*core).tasks[old].state == State::Running { old } else { IDLE })
+        };
         (*core).tasks[old].slice = 0;
         if next == old { return frame; }
         // Kernel and interrupt handlers are compiled soft-float. Save the
