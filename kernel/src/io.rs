@@ -322,3 +322,41 @@ pub(crate) fn finish_boot_exchange() -> Result<(), &'static str> {
     debug::write(b"AETHER PROCESS FD IPC CLEANUP PASS\n");
     Ok(())
 }
+
+
+/// Read-only trusted desktop snapshot. No borrowed inode data leaves the guard.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DesktopEntry {
+    pub name: [u8;48], pub len: usize, pub size: usize, pub kind: u8,
+}
+impl DesktopEntry {
+    pub const EMPTY: Self = Self { name:[0;48],len:0,size:0,kind:0 };
+}
+pub(crate) fn desktop_list(mount: usize, out: &mut [DesktopEntry;16]) -> usize {
+    let _irq = scheduler::IrqGuard::new();
+    let m = match mount { 0=>Mount::Root,1=>Mount::Bin,2=>Mount::Tmp,3=>Mount::Ipc,_=>return 0 };
+    let s=state();
+    let mut count=0;
+    *out=[DesktopEntry::EMPTY;16];
+    for n in &s.nodes {
+        if n.mount!=m {continue;}
+        let (kind,size)=match &n.kind {
+            Kind::Rom(b)=>(1,b.len()),Kind::Ram{len,..}=>(2,*len),Kind::Pipe=>(3,0),Kind::Empty=>continue,
+        };
+        out[count]=DesktopEntry{name:n.name,len:n.len,size,kind};
+        count+=1;
+    }
+    count
+}
+/// Desktop may read RAMFS only; never consume a pipe or execute an image.
+pub(crate) fn desktop_read(path:&[u8],out:&mut [u8])->Option<usize>{
+    let _irq=scheduler::IrqGuard::new();
+    let (mount,name)=resolve(path)?;
+    if mount!=Mount::Tmp{return None;}
+    let s=state();
+    let i=s.find(mount,name)?;
+    match &s.nodes[i].kind{
+        Kind::Ram{len,bytes}=>{let n=(*len).min(out.len());out[..n].copy_from_slice(&bytes[..n]);Some(n)}
+        _=>None,
+    }
+}
