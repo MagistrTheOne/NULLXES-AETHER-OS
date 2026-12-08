@@ -405,3 +405,29 @@ AETHER SMP TWO CPU RUNTIME ONLINE
 AETHER AP ISOLATED IDLE BSP SCHEDULER ONLY
 
 The AP stays in an interrupt-enabled HLT loop after startup. User and kernel tasks still execute only on BSP; no task migration, general AP job queue, APIC timer calibration, periodic scheduling ticks, AP-to-BSP IPI, IOAPIC redirection, cross-core TLB shootdown, or shared-address-space scheduling. The AP only uses its permanent kernel mappings, and never enters a process root. The sealed trampoline and AP stacks are permanently reserved, including after a timeout; no retry or hotplug. If an AP handshake fails while BSP remains operational, startup logs AETHER AP STARTUP INCOMPLETE with a reason and proceeds on BSP. Exceptions before the AP IDT is established are not recoverable by this mechanism and may cause a VM reset/shutdown. Only the user's manual compile and QEMU run can confirm actual startup. Composer 2.5 and user ABI unchanged.
+
+
+## STAGE 08.2g-a / 08.2h-a — multicore compute dispatcher and job affinity
+
+The verified 08.2c–08.2f AP runtime is extended with a real bounded compute service. Both CPUs may claim a queued built-in job. The BSP processes at most one job per idle service iteration; the AP receives a targeted IPI and drains eligible jobs with an interrupt-safe CLI/check/STI-HLT sequence. CPU worker index 0 is BSP, index 1 is the selected AP (not necessarily its physical APIC ID). Affinity 0 pins a job to BSP, 1 pins to AP, 2 permits either CPU; AUTO jobs fall back to BSP when no AP is available. The process scheduler and all user CR3s remain BSP-only. No task migration, arbitrary function-pointer submission, AP user-mode execution or SMP time slicing.
+
+One job per scheduler slot (including one trusted shell slot), monotonically allocated handle, owner PID, bounded copied input and output buffers, shared queue protected by an IRQ-safe spinlock, round-robin selection and arithmetic outside the lock. Jobs use the following built-in kernels: operation 1 signed i16 dot product, vector length 1–256, concatenated vectors; operation 2 signed i16 row-major square matrix multiplication, dimension 1–16, concatenated matrices A then B. Both use exact signed i64 accumulation, no saturation, floating point or SIMD yet. Input size is 4*n bytes for dot product or 4*n*n bytes for matrix multiplication. Output is one little-endian i64 or n*n row-major little-endian i64 values. Maximum 1024 input bytes, 2048 output bytes. These are supervisor-owned exchange buffers, not user-mapped shared memory.
+
+New scheduled syscalls for external application capability:
+- 32 COMPUTE_SUBMIT(op,affinity,n,src_ptr,src_bytes) -> positive job handle, or negative errno.
+- 33 COMPUTE_COLLECT(handle,dst_ptr,capacity_bytes) -> copied output byte count; -11 pending, -90 buffer too small, -14 bad pointer, -5 failed AP job (consumes failure).
+- 34 COMPUTE_CANCEL(handle) -> 0; a running bounded arithmetic kernel may finish but its result is discarded, never published into a reused slot.
+- 35 COMPUTE_STATUS(handle) -> 1 queued, 2 running, 3 done, 4 failed; -9 invalid/foreign handle.
+- SUBMIT returns -16 if the slot already owns a job, -19 for explicit AP affinity without available AP, -22 invalid shape/affinity/size. Result copyout is BSP-only, validated with the SMAP-aware usercopy service. No user pointer or CR3 is retained by the AP. Process exit/fault/kill cancels ownership. If the AP reports fatal state outside the queue lock, BSP marks its unfinished pinned/running jobs failed; no general AP fault recovery or lock-owner-death recovery.
+
+Trusted shell commands (Composer appearance unchanged):
+cpu
+dot ap 1 2 3 4
+jobs
+matmul bsp 2 1 2 3 4 5 6 7 8
+jobs
+jobcancel
+
+The dot example computes [1,2] dot [3,4] = 11 on worker 1. The matrix example computes [[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,50]] on worker 0. Shell accepts up to 32 i16 values and matrix dimension at most 4, also limited by the existing command buffer. The application ABI supports the larger bounds above. Each completed shell result is collected once by jobs; wait or issue jobs again if pending. No new test infrastructure or boot-time synthetic workload added.
+
+Expected boot markers: AETHER SMP TWO CPU RUNTIME ONLINE; AETHER AP COMPUTE WORKER READY BSP PROCESS SCHEDULER ONLY; AETHER MULTICORE COMPUTE DISPATCH ONLINE; existing AETHER USER PROCESS SCHEDULING PASS. Actual completed jobs produce AETHER AP COMPUTE JOB COMPLETED and AETHER BSP COMPUTE JOB COMPLETED from BSP idle reporting; the shell shows the executing worker and arithmetic result. Counters aggregate successfully published jobs. No author-side compilation or execution. Shared user memory, cross-core TLB shootdown, expanded user VA, full multi-CPU task scheduling, and AI tensor acceleration remain open. No bootloader or external PANEL ABI changes.
