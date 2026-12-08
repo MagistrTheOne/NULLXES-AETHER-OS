@@ -1,42 +1,48 @@
-//! STAGE 03.5: single-BSP 1 MiB bump allocator.
-//! Deallocation intentionally does not reclaim space.
-use core::{alloc::{GlobalAlloc, Layout}, cell::UnsafeCell};
-use super::vmm::{HEAP_START, HEAP_PAGES};
-
-struct Bump(UnsafeCell<usize>);
-// SAFETY: only BSP executes; allocator mutation is protected by an IRQ guard.
-unsafe impl Sync for Bump {}
+//! Bounded reusable kernel heap. BSP and interrupt-guard serialized.
+//! A 16-byte allocation bitmap is supervisor-only, never stored in user data.
+use core::{alloc::{GlobalAlloc,Layout},cell::UnsafeCell};
+use super::vmm::{HEAP_START,HEAP_PAGES};
+const UNIT:usize=16;
+const UNITS:usize=HEAP_PAGES*4096/UNIT;
+const WORDS:usize=UNITS.div_ceil(64);
+struct Heap(UnsafeCell<[u64;WORDS]>);
+unsafe impl Sync for Heap{}
 #[global_allocator]
-static HEAP: Bump = Bump(UnsafeCell::new(0));
-
-unsafe impl GlobalAlloc for Bump {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let _irq = crate::scheduler::IrqGuard::new();
-        let offset = unsafe { &mut *self.0.get() };
-        let current = match (HEAP_START as usize).checked_add(*offset) {
-            Some(v) => v, None => return core::ptr::null_mut(),
-        };
-        let aligned = match current.checked_add(layout.align() - 1) {
-            Some(v) => v & !(layout.align() - 1),
-            None => return core::ptr::null_mut(),
-        };
-        let end = match aligned.checked_add(layout.size()) {
-            Some(v) => v, None => return core::ptr::null_mut(),
-        };
-        if end > HEAP_START as usize + HEAP_PAGES * 4096 {
-            return core::ptr::null_mut();
-        }
-        *offset = end - HEAP_START as usize;
-        aligned as *mut u8
-    }
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+static HEAP:Heap=Heap(UnsafeCell::new([0;WORDS]));
+fn marked(map:&[u64;WORDS],i:usize)->bool{map[i/64]&(1u64<<(i%64))!=0}
+fn mark(map:&mut[u64;WORDS],i:usize,on:bool){
+    if on{map[i/64]|=1u64<<(i%64);}else{map[i/64]&=!(1u64<<(i%64));}
 }
-
-
-/// Allocate a diagnostic block using the installed global bump allocator.
-/// # Safety
-/// Only call after VMM maps the heap, on the single BSP with IF=0.
-pub(crate) unsafe fn allocate_probe(layout: Layout) -> *mut u8 {
-    // SAFETY: caller upholds allocator's early single-BSP contract.
-    unsafe { core::alloc::GlobalAlloc::alloc(&HEAP, layout) }
+unsafe impl GlobalAlloc for Heap{
+    unsafe fn alloc(&self,layout:Layout)->*mut u8{
+        let _irq=crate::scheduler::IrqGuard::new();
+        let map=unsafe{&mut*self.0.get()};
+        let n=layout.size().max(1).div_ceil(UNIT);
+        if n>UNITS{return core::ptr::null_mut();}
+        let mut i=0;
+        while i<=UNITS-n{
+            let address=HEAP_START as usize+i*UNIT;
+            let Some(aligned)=address.checked_add(layout.align()-1).map(|p|p&!(layout.align()-1))else{break;};
+            i=(aligned-HEAP_START as usize)/UNIT;
+            if i>UNITS-n{break;}
+            if let Some(busy)=(i..i+n).find(|&j|marked(map,j)){i=busy+1;continue;}
+            for j in i..i+n{mark(map,j,true);}
+            return (HEAP_START as usize+i*UNIT)as*mut u8;
+        }
+        core::ptr::null_mut()
+    }
+    unsafe fn dealloc(&self,p:*mut u8,layout:Layout){
+        let _irq=crate::scheduler::IrqGuard::new();
+        let address=p as usize;let base=HEAP_START as usize;
+        assert!(address>=base&&address%UNIT==0);
+        let i=(address-base)/UNIT;let n=layout.size().max(1).div_ceil(UNIT);
+        let map=unsafe{&mut*self.0.get()};
+        assert!(i.checked_add(n).is_some_and(|end|end<=UNITS)&&(i..i+n).all(|j|marked(map,j)));
+        unsafe{core::ptr::write_bytes(p,0,n*UNIT);}
+        for j in i..i+n{mark(map,j,false);}
+    }
+}
+/// Diagnostic allocation via the same kernel allocator.
+pub(crate) unsafe fn allocate_probe(layout:Layout)->*mut u8{
+    unsafe{GlobalAlloc::alloc(&HEAP,layout)}
 }
