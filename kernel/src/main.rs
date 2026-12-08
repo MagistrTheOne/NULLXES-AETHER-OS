@@ -5,6 +5,7 @@
 mod boot;
 mod cpu;
 mod debug;
+mod memory;
 mod panic;
 
 use boot::protocol::AetherBootInfo;
@@ -31,6 +32,18 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
     unsafe {
         cpu::initialize();
         debug::write(b"AETHER KERNEL ONLINE\n");
+    }
+
+    // SAFETY: BootInfo was validated and the loader identity-mapped its
+    // final memory-map buffer. We remain on the single BSP with IF=0.
+    let info = unsafe { &*boot_info };
+    if let Err(reason) = unsafe { memory::initialize(info) } {
+        debug::write(b"AETHER PMM INIT FAILED: ");
+        debug::write(reason.as_bytes());
+        debug::write(b"\n");
+    }
+    // SAFETY: Early kernel remains at CPL0 and never returns to firmware.
+    unsafe {
         cpu::halt_forever()
     }
 }
