@@ -444,7 +444,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
                 } else { (*frame).rax = 0; }
             }
             15 => (*frame).rax = crate::xstate::features(),
-            9..=14 | 16..=24 => match if number>=20 {crate::gui::dispatch(id,number,args)} else {crate::io::dispatch(id,number,args)} {
+            9..=14 | 16..=25 => match if (20..=24).contains(&number) {crate::gui::dispatch(id,number,args)} else {crate::io::dispatch(id,number,args)} {
                 crate::io::Action::Return(value) => (*frame).rax = value,
                 crate::io::Action::Block(key) => {
                     // INT imm8 is precisely two bytes; preserve arguments and ID.
