@@ -146,3 +146,15 @@ pub(crate) fn terminate(pid:u64)->Result<(),&'static str>{
     debug::write(b"AETHER APPLICATION TERMINATED BY PID\n");
     Ok(())
 }
+
+pub(crate) fn memory_call(id:usize,op:u64,a:[u64;6])->u64{
+    let _g=scheduler::IrqGuard::new();
+    let m=unsafe{&mut *MANAGER.0.get()};
+    let Some(p)=m.slots[id].as_mut()else{return (-13i64)as u64;};
+    if p.kind!=3||p.pid!=scheduler::user_pid(id){return (-13i64)as u64;}
+    let result=match op{26=>p.space.mmap(a[0]),27=>p.space.munmap(a[0],a[1]),_=>Err(-38)};
+    match result{
+        Ok(v)=>{debug::write(if op==26{b"AETHER USER MMAP ONLINE\n"}else{b"AETHER USER MUNMAP ONLINE\n"});v}
+        Err(e)=>e as u64,
+    }
+}
