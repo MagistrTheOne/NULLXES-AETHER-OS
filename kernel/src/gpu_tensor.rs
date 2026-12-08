@@ -21,6 +21,7 @@ const I_MAT:u32=1;
 const F_MAT:u32=2;
 const F_ADD:u32=3;
 const F_MUL:u32=4;
+const F_BATCH_ADD:u32=5;
 const POISON:u32=0x7fc0dead;
 const PREFIX:&str="COMP\nPROPERTY CS_FIXED_BLOCK_WIDTH 1\nPROPERTY CS_FIXED_BLOCK_HEIGHT 1\nPROPERTY CS_FIXED_BLOCK_DEPTH 1\nDCL BUFFER[0]\nDCL TEMP[0..3]\nIMM[0] UINT32 {0, 16, 32, 0}\nLOAD TEMP[0], BUFFER[0], IMM[0].xxxx\nLOAD TEMP[1], BUFFER[0], IMM[0].yyyy\n";
 const SUFFIX:&str="STORE BUFFER[0].xyzw, IMM[0].zzzz, TEMP[2]\nEND\n\0";
@@ -30,8 +31,8 @@ const FADD:&str="ADD TEMP[2], TEMP[0], TEMP[1]\n";
 const FMUL:&str="MUL TEMP[2], TEMP[0], TEMP[1]\n";
 
 #[derive(Clone,Copy)]
-struct Job{handle:u64,op:u32,state:u8,error:i64,result:[u32;4],exact:bool}
-impl Job{const EMPTY:Self=Self{handle:0,op:0,state:0,error:0,result:[0;4],exact:false};}
+struct Job{handle:u64,op:u32,records:usize,state:u8,error:i64,result:[u32;4],exact:bool}
+impl Job{const EMPTY:Self=Self{handle:0,op:0,records:0,state:0,error:0,result:[0;4],exact:false};}
 #[derive(Clone,Copy)]
 struct Buffer{handle:u64,pid:u64,bytes:usize,shaders:u8,usable:bool,job:Job}
 impl Buffer{const EMPTY:Self=Self{handle:0,pid:0,bytes:0,shaders:0,usable:false,job:Job::EMPTY};}
@@ -194,7 +195,7 @@ impl Gpu{
         if !valid_op(op){return Err(-22);}
         if op!=u64::from(I_MAT)&&(0..8).any(|i|!finite(read32(page(slot),i*4))){return Err(-22);}
         let h=self.tensor_handle()?;
-        self.tensor.buffers[slot].job=Job{handle:h,op:op as u32,state:QUEUED,..Job::EMPTY};
+        self.tensor.buffers[slot].job=Job{handle:h,op:op as u32,records:1,state:QUEUED,..Job::EMPTY};
         debug::write(b"AETHER GPU TENSOR JOB QUEUED\n");Ok(h)
     }
     fn tensor_send(&mut self,slot:usize,e:&Encoder)->Result<(),i64>{
@@ -263,7 +264,7 @@ impl Gpu{
             if j.state!=QUEUED{continue;}
             self.tensor.cursor=(i+1)%SLOTS;
             self.tensor.buffers[i].job.state=RUNNING;
-            let result=self.tensor_execute(i,j.op);
+            let result=if j.op==F_BATCH_ADD{self.tensor_execute_batch(i,j.records)}else{self.tensor_execute(i,j.op)};
             let b=&mut self.tensor.buffers[i];
             match result{
                 Ok((v,exact))=>{
@@ -328,6 +329,7 @@ pub(crate) fn tensor_dispatch(slot:usize,op:u64,a:[u64;6])->u64{
                 if j.state==RUNNING{return Err(-16);}
                 g.tensor.buffers[slot].job=Job::EMPTY;Ok(0)
             }
+            60=>{g.tensor_owned(slot,pid,a[0])?;g.tensor_batch_submit(slot,a[1])}
             59=>{
                 let b=g.tensor_owned(slot,pid,a[0])?;
                 if b.job.state==QUEUED||b.job.state==RUNNING{return Err(-16);}
@@ -353,14 +355,14 @@ pub(crate) fn shell_submit(op:u32,words:[u32;8])->Result<u64,i64>{
     g.tensor_upload(0,0,&wire)?;
     g.tensor_submit(0,u64::from(op))
 }
-pub(crate) struct ShellJob{pub handle:u64,pub op:u32,pub words:[u32;4],pub exact:bool}
+pub(crate) struct ShellJob{pub handle:u64,pub op:u32,pub records:usize,pub words:[u32;4],pub exact:bool}
 pub(crate) fn shell_job()->Result<Option<ShellJob>,i64>{
     let _g=IrqGuard::new();
     let g=(unsafe{&mut*GPU.0.get()}).as_mut().ok_or(-19i64)?;
     let j=g.tensor.buffers[0].job;
     match j.state{
         0=>Ok(None),
-        DONE=>{g.tensor.buffers[0].job=Job::EMPTY;Ok(Some(ShellJob{handle:j.handle,op:j.op,words:j.result,exact:j.exact}))}
+        DONE=>{g.tensor.buffers[0].job=Job::EMPTY;Ok(Some(ShellJob{handle:j.handle,op:j.op,records:j.records,words:j.result,exact:j.exact}))}
         FAILED_JOB=>{g.tensor.buffers[0].job=Job::EMPTY;Err(j.error)}
         _=>Err(-11),
     }
@@ -377,4 +379,108 @@ pub(crate) fn shell_tensor_status()->(usize,usize,u64,u64,u8){
     let count=g.tensor.buffers.iter().filter(|b|b.handle!=0).count();
     let queued=g.tensor.buffers.iter().filter(|b|b.job.state==QUEUED).count();
     (count,queued,g.tensor.completed,g.tensor.buffers[0].handle,g.tensor.buffers[0].shaders)
+}
+
+
+// Each workgroup operates on one independent 48-byte A/B/C record.
+// BLOCK_ID is the workgroup index; no unbounded shader loop or user code.
+const BATCH_SHADER:&[u8]=b"COMP\n\
+PROPERTY CS_FIXED_BLOCK_WIDTH 1\n\
+PROPERTY CS_FIXED_BLOCK_HEIGHT 1\n\
+PROPERTY CS_FIXED_BLOCK_DEPTH 1\n\
+DCL BUFFER[0]\n\
+DCL SV[0], BLOCK_ID\n\
+DCL TEMP[0..3]\n\
+IMM[0] UINT32 {48,16,32,0}\n\
+UMUL TEMP[0], SV[0].xxxx, IMM[0].xxxx\n\
+UADD TEMP[1], TEMP[0], IMM[0].yyyy\n\
+LOAD TEMP[2], BUFFER[0], TEMP[0].xxxx\n\
+LOAD TEMP[3], BUFFER[0], TEMP[1].xxxx\n\
+ADD TEMP[2], TEMP[2], TEMP[3]\n\
+UADD TEMP[0], TEMP[0], IMM[0].zzzz\n\
+STORE BUFFER[0].xyzw, TEMP[0].xxxx, TEMP[2]\n\
+END\n\0";
+fn batch_input(slot:usize,record:usize)->[u32;8]{core::array::from_fn(|i|read32(page(slot),record*RECORD+i*4))}
+fn batch_hash(slot:usize,n:usize)->u64{
+    let mut h=0xcbf29ce484222325u64;
+    for i in 0..n{for v in batch_input(slot,i){h=(h^u64::from(v)).wrapping_mul(0x100000001b3);}}h
+}
+impl Gpu{
+    fn batch_bounds(&mut self,slot:usize,n:u64)->Result<usize,i64>{
+        self.tensor_idle(slot)?;
+        if n==0||n>self.tensor.buffers[slot].bytes as u64/RECORD as u64{return Err(-22);}
+        let caps=self.renderer_caps()?;
+        if !caps.compute||n>u64::from(caps.grid[0]){return Err(-95);}
+        Ok(n as usize)
+    }
+    fn tensor_batch_submit(&mut self,slot:usize,n:u64)->Result<u64,i64>{
+        let n=self.batch_bounds(slot,n)?;
+        if (0..n).any(|i|batch_input(slot,i).iter().any(|&v|!finite(v))){return Err(-22);}
+        let h=self.tensor_handle()?;
+        self.tensor.buffers[slot].job=Job{handle:h,op:F_BATCH_ADD,records:n,state:QUEUED,..Job::EMPTY};
+        debug::write(b"AETHER GPU BATCH JOB QUEUED\n");
+        debug::write(b"AETHER GPU TENSOR JOB QUEUED\n");Ok(h)
+    }
+    fn tensor_execute_batch(&mut self,slot:usize,n:usize)->Result<([u32;4],bool),i64>{
+        if !self.online{return Err(-19);}
+        let b=self.tensor.buffers[slot];
+        if n==0||n>b.bytes/RECORD{return Err(-22);}
+        let bit=1u8<<F_BATCH_ADD;
+        if b.shaders&bit==0{
+            let mut e=Encoder::new();e.shader_handle(shader(F_BATCH_ADD),BATCH_SHADER)?;
+            self.tensor_send(slot,&e)?;
+            self.tensor.buffers[slot].shaders|=bit;
+            debug::write(b"AETHER GPU TENSOR SHADER CACHED\n");
+        }
+        let hash=batch_hash(slot,n);
+        for i in 0..n{
+            let want=reference(F_ADD,batch_input(slot,i));
+            for j in 0..4{write32(page(slot),i*RECORD+32+j*4,want.map_or(POISON,|v|!v[j]));}
+        }
+        self.tensor_transfer(slot,true,b.bytes)?;
+        let mut e=Encoder::new();
+        e.cmd(31,0,&[shader(F_BATCH_ADD),COMPUTE_STAGE])?;
+        e.cmd(34,0,&[COMPUTE_STAGE,0,0,(n*RECORD)as u32,res(slot)])?;
+        e.cmd(37,0,&[1,1,1,n as u32,1,1,0,0])?;
+        e.cmd(36,0,&[0xfff])?;
+        self.tensor_send(slot,&e)?;
+        for i in 0..n{
+            let want=reference(F_ADD,batch_input(slot,i));
+            for j in 0..4{write32(page(slot),i*RECORD+32+j*4,want.map_or(POISON,|v|!v[j]));}
+        }
+        self.tensor_transfer(slot,false,b.bytes)?;
+        if batch_hash(slot,n)!=hash{return Err(-5);}
+        let mut exact=true;
+        for i in 0..n{
+            let want=reference(F_ADD,batch_input(slot,i));
+            exact&=want.is_some();
+            for j in 0..4{
+                let got=read32(page(slot),i*RECORD+32+j*4);
+                if !finite(got)||want.is_some_and(|v|!fp_equal(got,v[j])){
+                    debug::write(b"AETHER GPU TENSOR READBACK MISMATCH\n");return Err(-5);
+                }
+            }
+        }
+        self.compute_verified=true;
+        debug::write(b"AETHER GPU FP32 BATCH ADD READBACK PASS\n");
+        if exact{debug::write(b"AETHER GPU TENSOR EXACT REFERENCE PASS\n");}
+        Ok((core::array::from_fn(|i|read32(page(slot),32+i*4)),exact))
+    }
+}
+/// Shell convenience for operating on a generated vector sequence, with the
+/// same bounded persistent resource and queue as user-owned applications.
+pub(crate) fn shell_batch(n:u64)->Result<u64,i64>{
+    let _g=IrqGuard::new();
+    let g=(unsafe{&mut*GPU.0.get()}).as_mut().ok_or(-19i64)?;
+    if g.tensor.buffers[0].handle==0{return Err(-9);}
+    let count=g.batch_bounds(0,n)?;
+    for i in 0..count{
+        for j in 0..4{
+            write32(page(0),i*RECORD+j*4,fp_bits((i%1024+j)as i64));
+            write32(page(0),i*RECORD+16+j*4,fp_bits((j+1)as i64));
+        }
+    }
+    let bytes=g.tensor.buffers[0].bytes;
+    g.tensor_transfer(0,true,bytes)?;
+    g.tensor_batch_submit(0,n)
 }
