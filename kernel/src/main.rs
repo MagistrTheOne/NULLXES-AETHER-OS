@@ -8,6 +8,7 @@ mod context;
 mod debug;
 mod drivers;
 mod graphics;
+mod gpu;
 mod input;
 mod net;
 mod netstack;
@@ -109,6 +110,7 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
     graphics::initialize(info);
     storage::initialize(&mut mapper);
     net::initialize(&mut mapper);
+    gpu::initialize(&mut mapper);
     compositor::initialize();
     process::initialize(mapper);
     if let Err(reason) = drivers::initialize() {
