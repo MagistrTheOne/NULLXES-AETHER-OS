@@ -21,7 +21,7 @@ pub(crate) fn dispatch(number: u64, args: [u64; 6]) -> Outcome {
             if length == 0 { return result(0); }
             if !vmm::user_access(address, length, false) { return result(EFAULT); }
             let mut bytes = [0u8; MAX_WRITE as usize];
-            unsafe { core::ptr::copy_nonoverlapping(address as *const u8, bytes.as_mut_ptr(), length as usize); }
+            if !crate::usercopy::read(address,&mut bytes[..length as usize]){return result(EFAULT);}
             debug::write(&bytes[..length as usize]);
             Outcome::Return(length)
         }
@@ -36,7 +36,7 @@ pub(crate) fn dispatch(number: u64, args: [u64; 6]) -> Outcome {
         4 => {
             // Write the little-endian ABI version into a user-owned RW page.
             if !vmm::user_access(args[0], 8, true) { return result(EFAULT); }
-            unsafe { core::ptr::copy_nonoverlapping(ABI_VERSION.to_le_bytes().as_ptr(), args[0] as *mut u8, 8); }
+            if !crate::usercopy::write(args[0],&ABI_VERSION.to_le_bytes()){return result(EFAULT);}
             Outcome::Return(0)
         }
         _ => result(ENOSYS),
