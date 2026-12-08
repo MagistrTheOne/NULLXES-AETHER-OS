@@ -55,7 +55,7 @@ fn host_wifi()->([u8;32],usize){
             for b in data.iter_mut().take(size as usize){
                 let v=inb(0x511);
                 if v==0{break;}
-                *b=match v{b'a'..=b'z'=>v-32,b'A'..=b'Z'|b'0'..=b'9'|b' '|b'-'|b'.'|b'/'=>v,_=>b'-'};
+                *b=match v{b'a'..=b'z'|b'A'..=b'Z'|b'0'..=b'9'|b' '|b'-'|b'_'|b'.'|b'/'=>v,_=>b'-'};
                 len+=1;
             }
             return (data,len);
@@ -177,7 +177,7 @@ fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
         0=>{
             let x=r.x+16;let y=r.y+58;
             d.text(x,y,b"AETHER KERNEL",2,LIGHT,inner);
-            let mut l=Line::EMPTY;let _=write!(l,"Free RAM: {} MiB",s.free/256);d.text(x,y+34,l.bytes(),2,TEXT,inner);
+            let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);d.text(x,y+34,l.bytes(),2,TEXT,inner);
             let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);d.text(x,y+60,l.bytes(),2,TEXT,inner);
             d.text(x,y+92,b"Ring 3 / VFS / IPC",2,MUTED,inner);
             d.text(x,y+118,b"Security policy active",2,0x84c69a,inner);
