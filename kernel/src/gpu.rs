@@ -520,13 +520,45 @@ const ADD_BYTES:usize=48;
 // These offsets are from virgl_hw.h; never cast a variable wire blob to a
 // native struct or read beyond its returned length.
 const CAPS_RENDER_MASK:usize=68;
-const CAPS_FEATURES:usize=388;
-const CAPS_SSBO:usize=428;
-const CAPS_INVOCATIONS:usize=448;
-const CAPS_GRID:usize=456;
-const CAPS_BLOCK:usize=468;
+// virgl_caps_v1: max_version + 4*64-byte format masks + 12 u32.
+const CAPS_V1_BYTES:usize=308;
+const CAPS_GLSL:usize=264;
+// virgl_caps_v2 begins immediately after v1; all preceding fields
+// are 32-bit words. 388 is shader_buffer_offset_alignment, not flags.
+const CAPS_FEATURES:usize=CAPS_V1_BYTES+21*4;
+const CAPS_SSBO:usize=CAPS_FEATURES+10*4;
+const CAPS_INVOCATIONS:usize=CAPS_SSBO+5*4;
+const CAPS_GRID:usize=CAPS_INVOCATIONS+2*4;
+const CAPS_BLOCK:usize=CAPS_GRID+3*4;
+const CAPS_RENDERER:usize=696;
+const CAPS_RENDERER_BYTES:usize=64;
+const CAP_BARRIER:u32=1<<6;
+const CAP_COMPUTE:u32=1<<7;
 #[derive(Clone,Copy)]
-struct RendererCaps{render:bool,compute:bool}
+pub(crate) struct RendererCaps{
+    pub render:bool,pub compute:bool,pub id:u32,pub version:u32,pub bytes:usize,
+    pub glsl:u32,pub flags:u32,pub ssbo:u32,pub invocations:u32,
+    pub grid:[u32;3],pub block:[u32;3],pub full_compute_fields:bool,
+    name:[u8;CAPS_RENDERER_BYTES],name_len:usize,
+}
+impl RendererCaps{
+    pub(crate) fn renderer(&self)->&[u8]{
+        if self.name_len==0{b"not reported"}else{&self.name[..self.name_len]}
+    }
+    fn report(&self){
+        use core::fmt::{self,Write};
+        struct Log;
+        impl Write for Log{
+            fn write_str(&mut self,s:&str)->fmt::Result{debug::write(s.as_bytes());Ok(())}
+        }
+        let mut l=Log;
+        let _=writeln!(l,"AETHER VIRGL CAPSET ID {} VERSION {} BYTES {} GLSL {}",self.id,self.version,self.bytes,self.glsl);
+        debug::write(b"AETHER VIRGL RENDERER: ");debug::write(self.renderer());debug::write(b"\n");
+        let _=writeln!(l,"AETHER VIRGL CAPS FLAGS 0x{:08x} SSBO {} INVOCATIONS {}",self.flags,self.ssbo,self.invocations);
+        let _=writeln!(l,"AETHER VIRGL GRID {} {} {} BLOCK {} {} {}",self.grid[0],self.grid[1],self.grid[2],self.block[0],self.block[1],self.block[2]);
+        let _=writeln!(l,"AETHER VIRGL COMPUTE FIELDS {} BARRIER {} SHADER {} ELIGIBLE {}",self.full_compute_fields,self.flags&CAP_BARRIER!=0,self.flags&CAP_COMPUTE!=0,self.compute);
+    }
+}
 struct Encoder{bytes:[u8;480],len:usize}
 impl Encoder{
     fn new()->Self{Self{bytes:[0;480],len:0}}
@@ -574,13 +606,30 @@ impl Gpu{
         let mut b=[0;8];put32(&mut b,0,cap.id);put32(&mut b,4,cap.version);
         let len=self.exchange(0x0109,0,&b,OK_CAPSET,24+cap.size as usize).map_err(|_|-5i64)?-24;
         if len!=cap.size as usize{self.quarantine();return Err(-5);}
-        let field=|offset:usize|read32(ctrl(),RESP+24+offset);
+        // Bounds are checked against the actual fenced response, not the
+        // maximum possible struct size. Old hosts may omit the tail.
+        let field=|offset:usize|if offset+4<=len{read32(ctrl(),RESP+24+offset)}else{0};
         let render=field(CAPS_RENDER_MASK)&(1<<FORMAT_BGRA8)!=0;
-        let compute=cap.id==2&&len>=CAPS_BLOCK+12
-            &&field(CAPS_FEATURES)&0xc0==0xc0
-            &&field(CAPS_SSBO)>0&&field(CAPS_INVOCATIONS)>0
-            &&(0..3).all(|i|field(CAPS_GRID+i*4)>0&&field(CAPS_BLOCK+i*4)>0);
-        Ok(RendererCaps{render,compute})
+        let v2=|offset:usize|if cap.id==2{field(offset)}else{0};
+        let flags=v2(CAPS_FEATURES);
+        let ssbo=v2(CAPS_SSBO);
+        let invocations=v2(CAPS_INVOCATIONS);
+        let grid=core::array::from_fn(|i|v2(CAPS_GRID+i*4));
+        let block=core::array::from_fn(|i|v2(CAPS_BLOCK+i*4));
+        let full_compute_fields=cap.id==2&&len>=CAPS_BLOCK+12;
+        let compute=full_compute_fields&&flags&(CAP_BARRIER|CAP_COMPUTE)==(CAP_BARRIER|CAP_COMPUTE)
+            &&ssbo>0&&invocations>0&&grid.iter().all(|&x|x>0)&&block.iter().all(|&x|x>0);
+        let mut name=[0u8;CAPS_RENDERER_BYTES];let mut name_len=0;
+        if cap.id==2&&len>=CAPS_RENDERER+CAPS_RENDERER_BYTES{
+            for i in 0..name.len(){
+                let b=unsafe{ptr::read_volatile(ctrl().add(RESP+24+CAPS_RENDERER+i))};
+                if b==0{break;}
+                name[i]=if (32..=126).contains(&b){b}else{b'?'};
+                name_len+=1;
+            }
+        }
+        Ok(RendererCaps{render,compute,id:cap.id,version:cap.version,bytes:len,
+            glsl:field(CAPS_GLSL),flags,ssbo,invocations,grid,block,full_compute_fields,name,name_len})
     }
     fn scratch_create(&mut self,target:u32,format:u32,bind:u32,w:u32,h:u32,bytes:usize)->Result<(),i64>{
         if bytes==0||bytes>STAGING_BYTES{return Err(-22);}
@@ -654,7 +703,8 @@ impl Gpu{
     }
     fn add4(&mut self,words:[u32;8])->Result<[u32;4],i64>{
         self.compute_verified=false;
-        if !self.renderer_caps()?.compute{return Err(-95);}
+        let caps=self.renderer_caps()?;
+        if !caps.compute{caps.report();debug::write(b"AETHER GPU COMPUTE CAPABILITIES REJECTED\n");return Err(-95);}
         let mut enc=Encoder::new();
         enc.shader(ADD_SHADER)?;
         enc.cmd(31,0,&[SHADER,COMPUTE_STAGE])?;
@@ -683,10 +733,10 @@ impl Gpu{
         Ok(out)
     }
 }
-pub(crate) fn shell_features()->Result<(bool,bool),i64>{
+pub(crate) fn shell_features()->Result<RendererCaps,i64>{
     let _g=IrqGuard::new();
     let g=(unsafe{&mut*GPU.0.get()}).as_mut().ok_or(-19i64)?;
-    let c=g.renderer_caps()?;Ok((c.render,c.compute))
+    let c=g.renderer_caps()?;c.report();Ok(c)
 }
 pub(crate) fn shell_clear()->Result<u32,i64>{
     let _g=IrqGuard::new();
