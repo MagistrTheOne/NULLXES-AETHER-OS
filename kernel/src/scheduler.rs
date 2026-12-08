@@ -449,9 +449,13 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
                 crate::io::Action::Block(key) => {
                     // INT imm8 is precisely two bytes; preserve arguments and ID.
                     let Some(retry) = (*frame).rip.checked_sub(2) else { fail(b"bad syscall RIP"); };
-                    if !vmm::user_access(retry, 2, false) ||
-                        ptr::read(retry as *const u8) != 0xcd ||
-                        ptr::read((retry+1) as *const u8) != 0x80 { fail(b"bad syscall restart"); }
+                    let mut opcode=[0u8;2];
+                    if !crate::usercopy::read(retry,&mut opcode)||opcode!=[0xcd,0x80]{
+                        crate::security::fault(id,13);
+                        crate::security::revoke(id);crate::gui::release(id);crate::io::close_process(id);
+                        (*core).tasks[id].fault=14;(*core).tasks[id].exit_code=141;
+                        (*core).tasks[id].state=State::Exited;return schedule(frame,false);
+                    }
                     (*frame).rip = retry;
                     (*core).tasks[id].wait_key = key;
                     (*core).tasks[id].state = State::Blocked;
