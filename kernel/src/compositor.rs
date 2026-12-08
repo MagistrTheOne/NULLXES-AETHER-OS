@@ -24,6 +24,7 @@ struct Scene{
     net:crate::net::Status,net_open:bool,wifi:[u8;32],wifi_len:usize,
     mount:usize,cwd:[u8;64],cwd_len:usize,gui_gen:u64,entries:[DesktopEntry;16],count:usize,selected:usize,preview:Line,
     lines:[Line;12],line_count:usize,command:[u8;64],command_len:usize,
+    clipboard:crate::clipboard::Clipboard,
     last_refresh:u64,free:u64,ticks:u64,
 }
 struct Global(UnsafeCell<Scene>);unsafe impl Sync for Global{}
@@ -32,6 +33,7 @@ static SCENE:Global=Global(UnsafeCell::new(Scene{
     net:crate::net::Status{level:0,dns_failed:false},net_open:false,wifi:[0;32],wifi_len:0,
     mount:0,cwd:[0;64],cwd_len:0,gui_gen:0,entries:[DesktopEntry::EMPTY;16],count:0,selected:usize::MAX,preview:Line::EMPTY,
     lines:[Line::EMPTY;12],line_count:0,command:[0;64],command_len:0,last_refresh:0,free:0,ticks:0,
+    clipboard:crate::clipboard::Clipboard::new(),
 }));
 fn rect(x:i32,y:i32,w:i32,h:i32)->Rect{Rect{x,y,w,h}}
 fn cursor(s:&Scene)->Rect{rect(s.x,s.y,20,24)}
@@ -151,6 +153,16 @@ fn preview(s:&mut Scene,i:usize){
         }
         None=>s.preview=Line::from(b"Read unavailable"),
     }
+}
+fn append_clip(s:&mut Scene,v:crate::clipboard::Text){
+    let n=v.len.min(s.command.len()-s.command_len);
+    s.command[s.command_len..s.command_len+n].copy_from_slice(&v.bytes[..n]);
+    s.command_len+=n;
+    if n!=0{debug::write(b"AETHER TERMINAL CLIPBOARD PASTE\n");}
+}
+fn terminal_focus(s:&Scene)->Option<usize>{
+    if s.net_open||crate::gui::has_focus(){return None;}
+    active(s).filter(|&i|s.windows[i].kind==2)
 }
 fn execute(s:&mut Scene){
     let command=Line::from(&s.command[..s.command_len]);
@@ -374,9 +386,10 @@ pub(crate) fn initialize(){
     s.windows[1].r=rect(right,(d.height-height-86).max(60),width,height);
     s.windows[2].r=rect(right,60,width,height);
     s.x=d.width/2;s.y=d.height/2;s.online=true;
+    s.clipboard.initialize();
     (s.wifi,s.wifi_len)=host_wifi();s.net=crate::net::status();refresh(s);
     if s.wifi_len!=0{debug::write(b"AETHER HOST WIFI BOOT LABEL READY\n");}
-    say(s,b"NULLXES AETHER / Native shell");say(s,b"Type help and press Enter.");
+    say(s,b"NULLXES AETHER / Native shell");say(s,b"Type help and press Enter.");say(s,b"Ctrl+C copy / Ctrl+V paste");
     render(s,d,d.bounds());
     debug::write(b"AETHER WINDOW COMPOSITOR ONLINE\nAETHER COMPOSITOR FIRST FRAME PRESENTED\nAETHER COMPOSER 2.5 ONLINE\n");
 }
@@ -396,8 +409,18 @@ pub(crate) fn poll(){
     for _ in 0..32{
         let Some(e)=crate::input::pop()else{break;};add(cursor(s));
         match e{
-            Event::Key(0x0f)=>{crate::gui::defocus();if let Some(i)=(0..2).rev().find(|&i|s.windows[i].visible){focus(s,i);add(d.bounds());}}
+            Event::Key(0x0f)=>{s.clipboard.cancel();crate::gui::defocus();if let Some(i)=(0..2).rev().find(|&i|s.windows[i].visible){focus(s,i);add(d.bounds());}}
+            Event::Shortcut(k)=>{
+                if let Some(i)=terminal_focus(s){
+                    if k==0x2e{
+                        let v=if s.command_len!=0{Line::from(&s.command[..s.command_len])}else if s.line_count!=0{s.lines[s.line_count-1]}else{Line::EMPTY};
+                        s.clipboard.copy(v.bytes());debug::write(b"AETHER TERMINAL CLIPBOARD COPY\n");
+                    }else if k==0x2f{if let Some(v)=s.clipboard.paste(now){append_clip(s,v);}}
+                    add(s.windows[i].r);
+                }
+            }
             Event::Key(k)=>{
+                s.clipboard.cancel();
                 if k==1&&s.net_open{s.net_open=false;add(d.bounds());}
                 else if k==0x3b{launch(s,0);add(d.bounds());}
                 else if k==0x3c{launch(s,1);add(d.bounds());}
@@ -416,6 +439,7 @@ pub(crate) fn poll(){
             Event::Mouse(dx,dy,b)=>{
                 let old=(s.x,s.y);s.x=(s.x+i32::from(dx)).clamp(0,d.width-1);s.y=(s.y+i32::from(dy)).clamp(0,d.height-1);
                 if b&1!=0&&s.buttons&1==0{
+                    s.clipboard.cancel();
                     s.drag=false;let mut hit=false;
                     if net_area(d).contains(s.x,s.y){launch(s,3);hit=true;}
                     else{for k in 0..4{if dock_button(d,k).contains(s.x,s.y)||(d.width>=700&&sidebar(d,k).contains(s.x,s.y)){launch(s,k as u8);hit=true;break;}}}
@@ -448,5 +472,8 @@ pub(crate) fn poll(){
         add(cursor(s));
         if !s.first_input{s.first_input=true;debug::write(b"AETHER COMPOSITOR INPUT EVENT PASS\n");}
     }
+    let term=terminal_focus(s);
+    if term.is_none(){s.clipboard.cancel();}
+    if let Some(v)=s.clipboard.poll(now){if let Some(i)=term{append_clip(s,v);add(s.windows[i].r);}}
     if let Some(r)=damage{render(s,d,r);}
 }
