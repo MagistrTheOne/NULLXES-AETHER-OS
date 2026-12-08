@@ -127,3 +127,19 @@ AETHER PHYSICAL FRAMES MANAGED: ...
 ~~~
 
 On failure, the kernel emits AETHER PMM INIT FAILED followed by a reason and halts. No build or runtime verification was performed by the assistant.
+
+## STAGE 03.4 / 03.5 / 03.6 (combined bootstrap implementation)
+
+- 03.4: kernel-side four-level VMM reuses the 384-page loader paging arena, which is already identity-mapped; no paging frame reclamation. A supervisor-only RW/NX mapping API and TLB invalidation are provided. Only heap mappings may be unmapped.
+- 03.5: 256 physical 4 KiB frames from PMM are mapped at virtual address 0x40000000. A 1 MiB bump GlobalAlloc provides allocation but does **not** reclaim memory on dealloc. No concurrent CPUs or interrupts.
+- 03.6: a kernel-owned IDT is installed, with fatal exception stubs and separate double-fault IST2. Maskable interrupts remain **disabled**. No PIC/APIC, IRQ acknowledgement, timer or resumable exception handling is claimed.
+- The boot protocol ABI v1 and bootloader sources are unchanged.
+- This is an early bootstrap implementation, **not** a complete production VMM, general-purpose heap or IRQ subsystem.
+- Manual verification is required; no assistant-side compilation or execution was performed.
+
+Expected additional debugcon lines after PMM ONLINE:
+AETHER VMM ONLINE
+AETHER KERNEL HEAP ONLINE
+AETHER EXCEPTION IDT ONLINE
+
+Run the existing manual Rust 1.91 kernel build, stage KERNEL.ELF onto the ESP and launch QEMU/OVMF as described above.

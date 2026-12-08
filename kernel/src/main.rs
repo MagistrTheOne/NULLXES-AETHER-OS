@@ -5,6 +5,7 @@
 mod boot;
 mod cpu;
 mod debug;
+mod interrupts;
 mod memory;
 mod panic;
 
@@ -42,8 +43,28 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
         debug::write(reason.as_bytes());
         debug::write(b"\n");
     }
-    // SAFETY: Early kernel remains at CPL0 and never returns to firmware.
-    unsafe {
-        cpu::halt_forever()
+    // SAFETY: STAGE 03.2 loader identity-maps its active paging arena.
+    let mut mapper = match unsafe { memory::vmm::Mapper::initialize() } {
+        Ok(mapper) => mapper,
+        Err(reason) => {
+            debug::write(b"AETHER VMM FAILED: ");
+            debug::write(reason.as_bytes());
+            debug::write(b"\n");
+            unsafe { cpu::halt_forever() }
+        }
+    };
+    if let Err(reason) = mapper.map_heap() {
+        debug::write(b"AETHER VMM FAILED: ");
+        debug::write(reason.as_bytes());
+        debug::write(b"\n");
+        unsafe { cpu::halt_forever() }
     }
+    debug::write(b"AETHER VMM ONLINE\n");
+    debug::write(b"AETHER KERNEL HEAP ONLINE\n");
+
+    // SAFETY: loader GDT/TSS and IST1/IST2 remain valid, BSP IF=0.
+    unsafe { interrupts::initialize() };
+    debug::write(b"AETHER EXCEPTION IDT ONLINE\n");
+    // Maskable interrupts intentionally remain disabled.
+    unsafe { cpu::halt_forever() }
 }

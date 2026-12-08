@@ -4,6 +4,9 @@
 //! Bootloader, kernel, page tables, stack, BootInfo, final memory map, ACPI,
 //! runtime firmware, MMIO, and unknown memory types are NOT reclaimed.
 //! Returned physical addresses must be mapped by a future VMM before use.
+pub(crate) mod vmm;
+pub(crate) mod heap;
+
 use core::{cell::UnsafeCell, ptr};
 
 use crate::{boot::protocol::AetherBootInfo, debug};
