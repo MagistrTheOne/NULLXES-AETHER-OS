@@ -4,6 +4,9 @@
 //! No raw user submissions, IOMMU, or native physical GPU support.
 use core::{cell::UnsafeCell,ptr,sync::atomic::{fence,Ordering}};
 use crate::{debug,graphics::Rect,memory::vmm::Mapper,pci::{self,Bar,Device},scheduler::IrqGuard};
+#[path="gpu_tensor.rs"]
+mod tensor;
+pub(crate) use tensor::{tensor_dispatch,tensor_poll,shell_buffer,shell_submit,shell_job,shell_tensor_status,shell_cancel};
 
 const PAGE:usize=4096;
 const WIDTH:usize=800;
@@ -122,7 +125,7 @@ impl Capset{const EMPTY:Self=Self{id:0,version:0,size:0};}
 #[derive(Clone,Copy)]
 struct Context{pid:u64,handle:u64}
 impl Context{const EMPTY:Self=Self{pid:0,handle:0};}
-struct Gpu{compute_verified:bool,common:u64,notify:u64,dma:u64,stage_pa:u64,offered:u32,negotiated:u32,capsets:u32,known:usize,sets:[Capset;CAPSET_LIMIT],contexts:[Context;crate::scheduler::MAX],avail:u16,used:u16,fence_id:u64,width:usize,height:usize,scanout:u32,online:bool,first:bool,next:u64,resources:[Resource;crate::scheduler::MAX]}
+struct Gpu{tensor:tensor::Engine,compute_verified:bool,common:u64,notify:u64,dma:u64,stage_pa:u64,offered:u32,negotiated:u32,capsets:u32,known:usize,sets:[Capset;CAPSET_LIMIT],contexts:[Context;crate::scheduler::MAX],avail:u16,used:u16,fence_id:u64,width:usize,height:usize,scanout:u32,online:bool,first:bool,next:u64,resources:[Resource;crate::scheduler::MAX]}
 impl Gpu{
     fn quarantine(&mut self){
         self.online=false;
@@ -240,6 +243,7 @@ fn attach(mapper:&mut Mapper,dev:Device)->Result<Gpu,&'static str>{
     let dma=dma_span(mapper,ctrl(),PAGE)?;
     let pixels=dma_span(mapper,backing(),ALLOC_BYTES)?;
     let stage_pa=dma_span(mapper,staging(),STAGING_BYTES)?;
+    let tensor_pa=dma_span(mapper,tensor::backing_ptr(),tensor::BACKING_BYTES)?;
     unsafe{ptr::write_bytes(ctrl(),0,PAGE);ptr::write_bytes(backing(),0,ALLOC_BYTES);}
     write16(ctrl(),AVAIL,1); // suppress used notifications (polling)
     write16(p,24,QUEUE as u16);write16(p,26,0xffff);
@@ -249,7 +253,7 @@ fn attach(mapper:&mut Mapper,dev:Device)->Result<Gpu,&'static str>{
     }
     fence(Ordering::SeqCst);write16(p,28,1);
     write8(p,20,ACK|DRIVER|FEATURES_OK|DRIVER_OK);
-    let mut gpu=Gpu{compute_verified:false,common:c,notify:doorbell,dma,stage_pa,offered,negotiated,capsets,known:0,sets:[Capset::EMPTY;CAPSET_LIMIT],contexts:[Context::EMPTY;crate::scheduler::MAX],avail:0,used:0,fence_id:0,width:0,height:0,scanout:0,online:true,first:true,next:1,resources:[Resource::EMPTY;crate::scheduler::MAX]};
+    let mut gpu=Gpu{tensor:tensor::Engine::new(tensor_pa),compute_verified:false,common:c,notify:doorbell,dma,stage_pa,offered,negotiated,capsets,known:0,sets:[Capset::EMPTY;CAPSET_LIMIT],contexts:[Context::EMPTY;crate::scheduler::MAX],avail:0,used:0,fence_id:0,width:0,height:0,scanout:0,online:true,first:true,next:1,resources:[Resource::EMPTY;crate::scheduler::MAX]};
     if let Err(e)=gpu.prepare(pixels){gpu.quarantine();return Err(e);}
     if gpu.negotiated&VIRGL!=0{
         if let Err(e)=gpu.enumerate_capsets(){gpu.quarantine();return Err(e);}
@@ -267,7 +271,7 @@ pub(crate) fn initialize(mapper:&mut Mapper){
             debug::write(b"AETHER GPU OFFSCREEN RESOURCE SERVICE ONLINE\n");
             if accelerated{debug::write(b"AETHER GPU VIRGL CONTEXT TRANSPORT ONLINE\n");}
             else{debug::write(b"AETHER GPU COMPUTE BACKEND UNAVAILABLE 2D ONLY\n");}
-            if accelerated{debug::write(b"AETHER GPU BOUNDED RENDERER SERVICE ONLINE\n");}
+            if accelerated{debug::write(b"AETHER GPU BOUNDED RENDERER SERVICE ONLINE\n");debug::write(b"AETHER GPU TENSOR QUEUE SERVICE ONLINE\n");}
             else{debug::write(b"AETHER GPU SHADER EXECUTION UNAVAILABLE\n");}
         }
         Err(e)=>{debug::write(b"AETHER VIRTIO GPU UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");}
@@ -408,6 +412,7 @@ pub(crate) fn dispatch(slot:usize,op:u64,a:[u64;6])->u64{
 pub(crate) fn release(slot:usize,pid:u64){
     let _g=IrqGuard::new();
     let Some(g)=(unsafe{&mut*GPU.0.get()}).as_mut()else{return;};
+    g.tensor_release(slot,pid);
     if g.online&&g.contexts[slot].handle!=0&&g.contexts[slot].pid==pid{let _=g.context_close(slot);}
     if g.online&&g.resources[slot].handle!=0&&g.resources[slot].pid==pid{
         let _=g.resource_close(slot);
@@ -574,12 +579,13 @@ impl Encoder{
         self.header(op,obj,words.len())?;
         for &v in words{self.word(v)?;}Ok(())
     }
-    fn shader(&mut self,text:&[u8])->Result<(),i64>{
+    fn shader(&mut self,text:&[u8])->Result<(),i64>{self.shader_handle(SHADER,text)}
+    fn shader_handle(&mut self,handle:u32,text:&[u8])->Result<(),i64>{
         if text.is_empty()||text.last()!=Some(&0){return Err(-22);}
         let words=text.len().div_ceil(4);
         self.header(1,4,5+words)?;
         // Shader handle, stage, total text length, token capacity, local memory.
-        for v in [SHADER,COMPUTE_STAGE,text.len()as u32,256,0]{self.word(v)?;}
+        for v in [handle,COMPUTE_STAGE,text.len()as u32,256,0]{self.word(v)?;}
         self.bytes[self.len..self.len+text.len()].copy_from_slice(text);
         self.len+=words*4;Ok(())
     }
