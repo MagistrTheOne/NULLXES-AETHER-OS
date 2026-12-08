@@ -33,6 +33,9 @@ global_asm!(r#"
 .globl aether_pit_irq0
 aether_pit_irq0:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -56,6 +59,9 @@ aether_pit_irq0:
 .globl aether_reschedule_irq
 aether_reschedule_irq:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -178,6 +184,9 @@ aether_rt_128:
     jmp .Lruntime_common
 .Lruntime_common:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -214,6 +223,9 @@ aether_rt_128:
 .globl aether_irq_1
 aether_irq_1:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -234,6 +246,9 @@ aether_irq_1:
 .globl aether_irq_2
 aether_irq_2:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -254,6 +269,9 @@ aether_irq_2:
 .globl aether_irq_3
 aether_irq_3:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -274,6 +292,9 @@ aether_irq_3:
 .globl aether_irq_4
 aether_irq_4:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -294,6 +315,9 @@ aether_irq_4:
 .globl aether_irq_5
 aether_irq_5:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -314,6 +338,9 @@ aether_irq_5:
 .globl aether_irq_6
 aether_irq_6:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -334,6 +361,9 @@ aether_irq_6:
 .globl aether_irq_7
 aether_irq_7:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -354,6 +384,9 @@ aether_irq_7:
 .globl aether_irq_8
 aether_irq_8:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -374,6 +407,9 @@ aether_irq_8:
 .globl aether_irq_9
 aether_irq_9:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -394,6 +430,9 @@ aether_irq_9:
 .globl aether_irq_10
 aether_irq_10:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -414,6 +453,9 @@ aether_irq_10:
 .globl aether_irq_11
 aether_irq_11:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -434,6 +476,9 @@ aether_irq_11:
 .globl aether_irq_12
 aether_irq_12:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -454,6 +499,9 @@ aether_irq_12:
 .globl aether_irq_13
 aether_irq_13:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -474,6 +522,9 @@ aether_irq_13:
 .globl aether_irq_14
 aether_irq_14:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
@@ -494,6 +545,9 @@ aether_irq_14:
 .globl aether_irq_15
 aether_irq_15:
     cld
+    pushfq
+    and qword ptr [rsp], -262145
+    popfq
     push rax
     push rcx
     push rdx
