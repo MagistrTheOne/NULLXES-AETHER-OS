@@ -23,10 +23,7 @@ fn main() -> Status {
 
     let discovery = memory::discover();
     let mut boot_info = AetherBootInfo::new();
-    let protocol_version = boot_info.protocol_version;
-    let graphics = graphics::discover(&mut boot_info, |surface| {
-        screen::render(surface, protocol_version, discovery.is_ok(), None)
-    });
+    let graphics = graphics::discover(&mut boot_info, screen::render);
     if !matches!(&graphics, Ok(true))
         && text_fallback(&discovery, &boot_info, &graphics).is_err()
     {
@@ -141,7 +138,7 @@ fn text_fallback(
         if let Err(error) = graphics {
             writeln!(console, "GOP DETAIL: {:?}", error.status())?;
         } else {
-            writeln!(console, "GOP DETAIL: MODE UNSUITABLE FOR GRAPHICAL SCREEN")?;
+            writeln!(console, "GOP DETAIL: SPLASH RENDERING UNAVAILABLE")?;
         }
         writeln!(console, "\nBOOT PROTOCOL VERSION: {}", boot_info.protocol_version)?;
         writeln!(console, "BOOT PROTOCOL FOUNDATION READY")?;
