@@ -128,9 +128,9 @@ aether_ap_end:
 aether_ap_fatal:
     cli
     mov dword ptr [rip+AETHER_AP_STATE], 2
-1:
+.Lap_fatal_halt:
     hlt
-    jmp 1b
+    jmp .Lap_fatal_halt
 .globl aether_ap_ipi
 aether_ap_ipi:
     push rax
@@ -301,7 +301,9 @@ fn wait_for(mut condition:impl FnMut()->bool)->Result<bool,&'static str>{
         if AETHER_AP_STATE.load(Ordering::Acquire)==2{return Err("AP reported fatal exception");}
         if condition(){return Ok(true);}
         delay_us(10_000)?;
-    }Ok(condition())
+    }
+    if AETHER_AP_STATE.load(Ordering::Acquire)==2{return Err("AP reported fatal exception");}
+    Ok(condition())
 }
 fn launch(info:&AetherBootInfo,mapper:&mut Mapper)->Result<(),&'static str>{
     if info.validity&(VALID_ACPI_TOPOLOGY|VALID_AP_BOOTSTRAP)!=(VALID_ACPI_TOPOLOGY|VALID_AP_BOOTSTRAP){return Err("no AP bootstrap reservation");}
@@ -329,6 +331,7 @@ fn launch(info:&AetherBootInfo,mapper:&mut Mapper)->Result<(),&'static str>{
     debug::write(b"AETHER BSP TO AP IPI PASS\n");
     if !wait_for(||AETHER_AP_TIMER_COUNT.load(Ordering::Acquire)!=0)?{return Err("AP local timer timeout");}
     debug::write(b"AETHER AP LOCAL TIMER INTERRUPT PASS\n");
+    if AETHER_AP_STATE.load(Ordering::Acquire)!=1{return Err("AP left ready state");}
     debug::write(b"AETHER SMP TWO CPU RUNTIME ONLINE\n");
     Ok(())
 }
