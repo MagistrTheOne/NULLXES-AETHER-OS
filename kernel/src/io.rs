@@ -7,6 +7,7 @@ const N: usize = 16;
 const FDS: usize = 8;
 const FILE_BYTES: usize = 4096;
 const IO_MAX: usize = 256;
+const DISK_IO_MAX: usize = 4096;
 const PIPE_BYTES: usize = 512;
 const MSG_BYTES: usize = 128;
 const MSG_DEPTH: usize = 4;
@@ -154,7 +155,7 @@ impl State {
         if n == 0 { return ok(0); }
         if !vmm::user_access(dest, n as u64, true) { return err(EFAULT); }
         if let Some(f)=entry.disk{
-            let mut b=[0;IO_MAX];
+            let mut b=[0;DISK_IO_MAX];
             return match crate::diskfs::read_at(f,entry.offset,&mut b[..n]){
                 Ok(len)=>{copyout(dest,&b[..len]);self.fds[id][fd].as_mut().unwrap().offset+=len;ok(len)}
                 Err(_)=>err(-5),
@@ -317,7 +318,9 @@ pub(crate) fn dispatch(id: usize, number: u64, a: [u64;6]) -> Action {
             match s.open(id, &path[..n], a[2]) { Ok(fd) => ok(fd), Err(e) => err(e) }
         }
         10 | 11 => {
-            if a[2] > IO_MAX as u64 { return err(EINVAL); }
+            let disk_read=number==10&&s.fds[id].get(a[0]as usize).and_then(|v|*v).is_some_and(|fd|fd.disk.is_some());
+            let limit=if disk_read{DISK_IO_MAX}else{IO_MAX};
+            if a[2] > limit as u64 { return err(EINVAL); }
             if number == 10 { s.read(id, a[0] as usize, a[1], a[2] as usize) }
             else { s.write(id, a[0] as usize, a[1], a[2] as usize) }
         }
