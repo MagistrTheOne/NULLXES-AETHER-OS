@@ -39,7 +39,7 @@ unsafe extern "sysv64" {
     static aether_user_gp_resume: u8;
 }
 fn offset(label: *const u8) -> u64 {
-    label as u64 - unsafe { ptr::addr_of!(aether_user_start) } as u64
+    label as u64 - ptr::addr_of!(aether_user_start) as u64
 }
 fn fail(reason: &[u8]) -> ! {
     debug::write(b"AETHER RING3 FAILED: ");
@@ -81,8 +81,8 @@ fn descriptors() -> Result<(), &'static str> {
 pub(crate) fn validate(mapper: &mut Mapper) -> Result<(), &'static str> {
     if cpu::instructions::read_rflags() & 0x200 != 0 { return Err("ring3 setup IF set"); }
     descriptors()?;
-    let start = unsafe { ptr::addr_of!(aether_user_start) };
-    let size = offset(unsafe { ptr::addr_of!(aether_user_end) }) as usize;
+    let start = ptr::addr_of!(aether_user_start);
+    let size = offset(ptr::addr_of!(aether_user_end)) as usize;
     if size == 0 || size > 4096 { return Err("user image size"); }
     mapper.map_user_page(USER_BASE)?;
     mapper.map_user_page(STACK)?;
@@ -108,21 +108,21 @@ extern "sysv64" fn aether_user_trap(frame: &mut Trap, vector: u64) -> u64 {
     let phase = PHASE.load(Ordering::Relaxed);
     match (vector, phase) {
         (128, 1) if frame.rax == 0x1234 &&
-            frame.rip == USER_BASE + offset(unsafe { ptr::addr_of!(aether_user_gate_resume) }) => {
+            frame.rip == USER_BASE + offset(ptr::addr_of!(aether_user_gate_resume)) => {
             debug::write(b"AETHER CPL3 ENTRY AND GATE PASS\n");
             frame.rax = 0x5678;
             PHASE.store(2, Ordering::Relaxed);
         }
         (14, 2) if frame.error & 0x1f == 5 &&
-            frame.rip == USER_BASE + offset(unsafe { ptr::addr_of!(aether_user_pf) }) => {
+            frame.rip == USER_BASE + offset(ptr::addr_of!(aether_user_pf)) => {
             if unsafe { cpu::instructions::read_cr2() } != 0x200000 { fail(b"unexpected CR2"); }
-            frame.rip = USER_BASE + offset(unsafe { ptr::addr_of!(aether_user_pf_resume) });
+            frame.rip = USER_BASE + offset(ptr::addr_of!(aether_user_pf_resume));
             debug::write(b"AETHER USER KERNEL READ DENIED PASS\n");
             PHASE.store(3, Ordering::Relaxed);
         }
         (13, 3) if frame.error == 0 &&
-            frame.rip == USER_BASE + offset(unsafe { ptr::addr_of!(aether_user_gp) }) => {
-            frame.rip = USER_BASE + offset(unsafe { ptr::addr_of!(aether_user_gp_resume) });
+            frame.rip == USER_BASE + offset(ptr::addr_of!(aether_user_gp)) => {
+            frame.rip = USER_BASE + offset(ptr::addr_of!(aether_user_gp_resume));
             debug::write(b"AETHER USER PRIVILEGED CLI DENIED PASS\n");
             PHASE.store(4, Ordering::Relaxed);
         }
@@ -348,9 +348,10 @@ aether_user_gp_resume:
     # Valid bounded copyin, from the sealed RX page.
     mov eax, 1
     lea rdi, [rip + .Labi_message]
-    mov esi, .Labi_message_end - .Labi_message
+    lea rsi, [rip + .Labi_message_end]
+    sub rsi, rdi
     int 0x80
-    cmp rax, .Labi_message_end - .Labi_message
+    cmp rax, rsi
     jne .Luser_fail
     mov eax, 2
     xor edi, edi
