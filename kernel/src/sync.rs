@@ -44,7 +44,7 @@ impl Semaphore {
 pub(crate) struct Mutex<T> { owner: UnsafeCell<usize>, value: UnsafeCell<T> }
 // SAFETY: ownership is serialized with IRQ guards; T is accessible only to owner.
 unsafe impl<T: Send> Sync for Mutex<T> {}
-impl<T> Mutex<T> {
+impl<T: 'static> Mutex<T> {
     pub(crate) const fn new(value: T) -> Self {
         Self { owner: UnsafeCell::new(0), value: UnsafeCell::new(value) }
     }

@@ -85,7 +85,7 @@ fn spawn_at(id: usize, entry: Entry) {
         (*frame).rsp = rsp as u64;
         (*frame).rflags = 0x202;
         (*core).tasks[id] = Task { state: State::Ready, frame: frame as usize,
-            entry: Some(entry), ticks: 0, slice: 0, preemptions: 0 };
+            entry: Some(entry), ticks: 0, slice: 0, preemptions: 0, deadline: 0, wait_key: 0 };
     }
 }
 pub(crate) fn spawn(entry: Entry) -> Result<usize, &'static str> {
