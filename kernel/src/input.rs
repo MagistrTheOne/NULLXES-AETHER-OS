@@ -3,11 +3,11 @@ use core::cell::UnsafeCell;
 use crate::{debug,drivers::{inb,outb},scheduler::IrqGuard};
 const LIMIT:usize=100_000;
 #[derive(Clone,Copy)]
-pub(crate) enum Event { Key(u8), Mouse(i16,i16,u8) }
-struct State{q:[Option<Event>;64],head:usize,len:usize,packet:[u8;3],at:usize,extended:bool,mouse:bool}
+pub(crate) enum Event { Key(u8), Shortcut(u8), Mouse(i16,i16,u8) }
+struct State{q:[Option<Event>;64],head:usize,len:usize,packet:[u8;3],at:usize,extended:bool,pause_bytes:u8,ctrl:u8,mouse:bool}
 struct Global(UnsafeCell<State>);
 unsafe impl Sync for Global{}
-static STATE:Global=Global(UnsafeCell::new(State{q:[None;64],head:0,len:0,packet:[0;3],at:0,extended:false,mouse:false}));
+static STATE:Global=Global(UnsafeCell::new(State{q:[None;64],head:0,len:0,packet:[0;3],at:0,extended:false,pause_bytes:0,ctrl:0,mouse:false}));
 fn wait_input()->Result<(),&'static str>{
     for _ in 0..LIMIT{if inb(0x64)&2==0{return Ok(());}core::hint::spin_loop();}
     Err("i8042 input timeout")
@@ -50,7 +50,7 @@ impl State{
         self.q[(self.head+self.len)%self.q.len()]=Some(event);self.len+=1;
     }
     fn consume(&mut self,status:u8,b:u8){
-        if status&0xc0!=0{self.at=0;self.extended=false;return;}
+        if status&0xc0!=0{self.at=0;self.extended=false;self.pause_bytes=0;self.ctrl=0;return;}
         if status&0x20!=0{
             if !self.mouse{return;}
             if self.at==0 && b&8==0{return;}
@@ -63,9 +63,22 @@ impl State{
                 self.push(Event::Mouse(dx,-dy,flags&7));
             }
         } else {
-            if b==0xe0||b==0xe1{self.extended=true;return;}
-            if !self.extended && b&0x80==0 && b!=0xfa{self.push(Event::Key(b));}
-            self.extended=false;
+            if self.pause_bytes!=0{self.pause_bytes-=1;return;}
+            if b==0xe1{self.pause_bytes=5;self.extended=false;return;}
+            if b==0xe0{self.extended=true;return;}
+            let extended=self.extended;self.extended=false;
+            let code=b&0x7f;let released=b&0x80!=0;
+            if code==0x1d{
+                let bit=if extended{2}else{1};
+                if released{self.ctrl&=!bit;}else{self.ctrl|=bit;}
+                return;
+            }
+            if extended||released||b==0xfa{return;}
+            if self.ctrl!=0{
+                if code==0x2e||code==0x2f{self.push(Event::Shortcut(code));}
+                return;
+            }
+            self.push(Event::Key(code));
         }
     }
 }
