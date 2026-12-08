@@ -7,6 +7,11 @@ mod cpu;
 mod context;
 mod debug;
 mod drivers;
+mod graphics;
+mod input;
+mod net;
+mod security;
+mod compositor;
 mod io;
 mod pci;
 mod storage;
@@ -98,8 +103,12 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
         cr0 |= 1 << 3;
         core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
     }
+    security::initialize();
     io::initialize();
+    graphics::initialize(info);
     storage::initialize(&mut mapper);
+    net::initialize(&mut mapper);
+    compositor::initialize();
     process::initialize(mapper);
     if let Err(reason) = drivers::initialize() {
         debug::write(b"AETHER DRIVER INIT FAILED: ");

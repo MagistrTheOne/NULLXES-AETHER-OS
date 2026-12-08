@@ -210,6 +210,7 @@ impl State {
     fn send(&mut self, id: usize, pid: u64, src: u64, n: usize) -> Action {
         if n == 0 || n > MSG_BYTES { return err(EMSGSIZE); }
         let Some(target) = scheduler::slot_for_pid(pid) else { return err(ESRCH); };
+        if !crate::security::ipc_peer(id, target) { return err(-13); }
         let mut message = Message { sender: scheduler::user_pid(id), len: n, bytes: [0; MSG_BYTES] };
         if !copyin(src, &mut message.bytes[..n]) { return err(EFAULT); }
         let q = &mut self.boxes[target];
@@ -290,6 +291,7 @@ pub(crate) fn dispatch(id: usize, number: u64, a: [u64;6]) -> Action {
             let mut path = [0;64];
             let n = a[1] as usize;
             if !copyin(a[0], &mut path[..n]) { return err(EFAULT); }
+            if !crate::security::file_path(id, &path[..n], a[2]) { return err(-13); }
             match s.open(id, &path[..n], a[2]) { Ok(fd) => ok(fd), Err(e) => err(e) }
         }
         10 | 11 => {

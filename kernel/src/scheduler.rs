@@ -321,6 +321,8 @@ fn idle() {
             }
             if sync_verified { process::poll().unwrap_or_else(|e| fail(e.as_bytes())); }
         }
+        crate::compositor::poll();
+        crate::net::poll();
         unsafe { cpu::instructions::hlt() };
     }
 }
@@ -406,6 +408,8 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
         check(id, frame as usize);
         if cpu::instructions::read_cr3() != (*core).tasks[id].root { fail(b"wrong process CR3"); }
         if vector != 128 {
+            crate::security::fault(id, vector);
+            crate::security::revoke(id);
             crate::io::close_process(id);
             (*core).tasks[id].fault = vector as u8 + 1;
             (*core).tasks[id].exit_code = 128 + vector as u32;
@@ -414,6 +418,10 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
         }
         let number = (*frame).rax;
         let args = [(*frame).rdi, (*frame).rsi, (*frame).rdx, (*frame).r10, (*frame).r8, (*frame).r9];
+        if !crate::security::authorize(id, number) {
+            (*frame).rax = (-13i64) as u64;
+            return frame;
+        }
         match number {
             5 => (*frame).rax = (*core).tasks[id].pid,
             6 => (*frame).rax = timer::ticks(),
@@ -444,6 +452,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
             _ => match crate::syscall::dispatch(number, args) {
                 crate::syscall::Outcome::Return(value) => (*frame).rax = value,
                 crate::syscall::Outcome::Exit(code) => {
+                    crate::security::revoke(id);
                     crate::io::close_process(id);
                     (*core).tasks[id].exit_code = code;
                     (*core).tasks[id].state = State::Exited;

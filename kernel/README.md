@@ -263,3 +263,17 @@ AETHER IPC PIPE BLOCK WAKE PASS (only if pipe blocked during the boot exchange)
 AETHER PROCESS FD IPC CLEANUP PASS
 
 Prior scheduler/ELF/driver markers must still pass. Local compilation and QEMU pending.
+
+## STAGE 06.0 / 06.1 / 06.2a-d: display, input, graphics/network drivers, security and compositor
+
+Graphics reuses the loader's supervisor-only UC GOP mapping, validates geometry and RGB/BGR format, uses a bounded software backbuffer up to 2560x1440, clipping, bitmap text and dirty-region scanout. No bootloader changes. Kernel-owned compositor provides two overlapping windows, focus/z-order, pointer dragging and Tab focus switching. No application-owned surfaces or GPU command execution yet.
+
+PS/2 i8042 bounded initialization, IRQ1 keyboard translated set-1 make codes, IRQ12 three-byte mouse, bounded event queue, cursor clamping and input dispatch to the idle compositor. Mouse optional; no USB HID, keyboard layout engine or extended-key support.
+
+Intel 82574L (PCI 8086:10d3 / QEMU e1000e) driver maps BAR0 UC before persistent CR3 cloning, uses eight legacy RX/TX DMA descriptors per ring and permanently reserved DMA32 buffers. Polled RX/TX, bounded reset/completion, MAC validation and one fixed local ARP request (10.0.2.15 -> 10.0.2.2). Only a matching ARP reply is accepted; other inbound frames dropped. No IP, TCP, UDP, DHCP, DNS, sockets, VPN, authenticated ARP, Internet routing or user-controlled raw Ethernet. Run QEMU with explicit -nic user,model=e1000e,restrict=on for the isolated demo. NIC failure is nonfatal and does not count as TX/RX acceptance.
+
+Security: existing Ring3/CR3, W^X/NX, CR0.WP, checked copyin/out, guard pages and fault isolation remain. Enable SMEP when CPUID supports it; no SMAP because the existing copyin/out ABI requires adaptation. Per-slot default-deny capability masks granted by trusted process manager (boot workers get scoped filesystem/IPC/log rights, fault image no such capabilities), explicit path policy, IPC peer policy, revoke on exit/fault, bounded in-memory audit ring. Unknown or prohibited calls return -EACCES in scheduled contexts. Audit output is rate bounded; compact PID/operation digits are modulo 10, full numeric fields retained in memory. Network IP/raw access denied by design. The fault image exercises capability denial before its existing isolated exception. No claim of complete security: no secure boot/signing, user authentication, ASLR, stack guard pages for kernel task stacks, IOMMU, cryptography, persistent audit, firewall for a future IP stack or independent security review. No privileged exception for security researchers.
+
+GPU compute/accelerated 3D remain separate work: GPU memory/command submission, DMA isolation, interrupt/fence handling, shader/compute runtimes, graphics/compute APIs, SIMD context support, and larger address spaces. GOP scanout is not a native NVIDIA/AMD GPU driver and does not run CUDA, games or neural models.
+
+Expected boot markers: AETHER GOP SCANOUT DRIVER ONLINE; AETHER FRAMEBUFFER GRAPHICS ENGINE ONLINE; AETHER SECURITY DEFAULT DENY ONLINE; AETHER NETWORK POLICY DENY IP RAW USER ACCESS; AETHER E1000E DRIVER ONLINE; AETHER WINDOW COMPOSITOR ONLINE; AETHER COMPOSITOR FIRST FRAME PRESENTED; AETHER PS2 KEYBOARD ONLINE; AETHER PS2 MOUSE ONLINE. Hardware-dependent: AETHER E1000E TX DMA PASS; AETHER E1000E RX DMA ARP PASS. After keyboard/mouse interaction: AETHER COMPOSITOR INPUT EVENT PASS. Existing VFS/IPC/ELF/AHCI/scheduler markers must still pass. Local compile/QEMU pending.

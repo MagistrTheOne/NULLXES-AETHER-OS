@@ -219,7 +219,19 @@ aether_fault_start:
     .quad 4096
     .balign 4096
 aether_fault_code:
-
+    # This unprivileged image has no filesystem capability.
+    mov eax, 9
+    xor edi, edi
+    xor esi, esi
+    xor edx, edx
+    int 0x80
+    cmp rax, -13
+    jne .Lfault_policy_failed
+    ud2
+.Lfault_policy_failed:
+    mov eax, 2
+    mov edi, 1
+    int 0x80
     ud2
 aether_fault_code_end:
 .globl aether_fault_end

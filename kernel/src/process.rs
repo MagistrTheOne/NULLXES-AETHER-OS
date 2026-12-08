@@ -42,6 +42,7 @@ fn spawn(m: &mut Manager, path: &[u8], kind: u8) -> Result<u64, &'static str> {
     };
     assert!(m.slots[id].is_none());
     m.slots[id] = Some(Owned { space: app.space, pid, kind });
+    crate::security::grant(id, kind == 1);
     if kind == 1 { crate::io::attach_boot_pipe(id, pid == 1)?; }
     Ok(pid)
 }

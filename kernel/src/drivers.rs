@@ -134,6 +134,17 @@ pub(crate) fn initialize() -> Result<(), &'static str> {
         init: uart_init, interrupt: None, write: Some(uart_write) }) {
         let _ = write(id, b"AETHER COM1 DRIVER ONLINE\r\n");
     } else { debug::write(b"AETHER OPTIONAL COM1 UNAVAILABLE\n"); }
+    match crate::input::initialize() {
+        Ok(mouse) => {
+            register(Driver { name: b"PS2 KEYBOARD", irq: Some(1), init: crate::input::ready,
+                interrupt: Some(crate::input::on_irq), write: None })?;
+            if mouse {
+                register(Driver { name: b"PS2 MOUSE", irq: Some(12), init: crate::input::ready,
+                    interrupt: Some(crate::input::on_irq), write: None })?;
+            }
+        }
+        Err(e) => { debug::write(b"AETHER INPUT UNAVAILABLE: "); debug::write(e.as_bytes()); debug::write(b"\n"); }
+    }
     enable_registered_irqs();
     debug::write(b"AETHER DEVICE DRIVER FRAMEWORK ONLINE\n");
     Ok(())

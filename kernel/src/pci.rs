@@ -107,3 +107,21 @@ pub(crate) fn enumerate() -> Option<Device> {
     if count != 0 { debug::write(b"AETHER PCI ENUMERATION PASS\n"); }
     ahci
 }
+
+
+/// Look up one exact PCI function identity without touching BAR assignments.
+pub(crate) fn find(vendor: u16, device: u16) -> Option<Device> {
+    let _guard = crate::scheduler::IrqGuard::new();
+    for bus in 0..=255u8 {
+        for slot in 0..32u8 {
+            let Some(first) = probe(bus,slot,0) else { continue; };
+            for function in 0..if first.header & 0x80 != 0 {8} else {1} {
+                let dev = if function==0 {first} else {
+                    let Some(d)=probe(bus,slot,function) else {continue;}; d
+                };
+                if dev.vendor==vendor && dev.device==device {return Some(dev);}
+            }
+        }
+    }
+    None
+}
