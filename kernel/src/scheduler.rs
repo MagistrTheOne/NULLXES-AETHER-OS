@@ -5,7 +5,8 @@ use crate::{context::{self, Frame}, cpu, debug, timer, process, user, memory::vm
 
 pub(crate) const MAX: usize = 8;
 const IDLE: usize = 0;
-const STACK_BYTES: usize = 64 * 1024;
+const STACK_ALLOC_BYTES:usize=64*1024;
+const STACK_BYTES:usize=STACK_ALLOC_BYTES-4096;
 const QUANTUM: u64 = 5;
 const CANARY: u64 = 0xa37e_5afe_cafe_1041;
 type Entry = fn();
@@ -18,7 +19,7 @@ impl Task {
     }
 }
 #[repr(C, align(4096))]
-struct Stack([u8; STACK_BYTES]);
+struct Stack([u8; STACK_ALLOC_BYTES]);
 struct Core { tasks: [Task; MAX], current: usize, online: bool, kernel_root: u64 }
 struct Shared<T>(UnsafeCell<T>);
 // SAFETY: BSP only, scheduler accesses serialized by IF=0.
@@ -27,7 +28,7 @@ static CORE: Shared<Core> = Shared(UnsafeCell::new(Core {
     tasks: [const { Task::empty() }; MAX], current: IDLE, online: false, kernel_root: 0,
 }));
 static STACKS: Shared<[Stack; MAX]> =
-    Shared(UnsafeCell::new([const { Stack([0; STACK_BYTES]) }; MAX]));
+    Shared(UnsafeCell::new([const { Stack([0; STACK_ALLOC_BYTES]) }; MAX]));
 static PROGRESS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static PREEMPTIONS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -53,8 +54,13 @@ pub(crate) fn fail(reason: &[u8]) -> ! {
     debug::write(b"\n");
     unsafe { cpu::halt_forever() }
 }
-fn base(id: usize) -> usize {
-    unsafe { ptr::addr_of_mut!((*STACKS.0.get())[id]) as usize }
+fn guard_base(id:usize)->usize{
+    unsafe{ptr::addr_of_mut!((*STACKS.0.get())[id].0)as usize}
+}
+fn base(id:usize)->usize{guard_base(id)+4096}
+pub(crate) fn protect_stacks(mapper:&mut vmm::Mapper)->Result<(),&'static str>{
+    for id in 0..MAX{mapper.protect_stack_guard(guard_base(id)as u64)?;}
+    debug::write(b"AETHER KERNEL STACK GUARDS ONLINE\n");Ok(())
 }
 fn check(id: usize, frame: usize) {
     let lo = base(id);
