@@ -451,7 +451,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
                 } else { (*frame).rax = 0; }
             }
             15 => (*frame).rax = crate::xstate::features(),
-            26|27 => (*frame).rax = process::memory_call(id,number,args),
+            26|27|36..=40 => (*frame).rax = process::memory_call(id,number,args),
             28..=31 => (*frame).rax = crate::net::socket_call(id,number,args),
             32..=35 => (*frame).rax = crate::work::dispatch(id,number,args),
             9..=14 | 16..=25 => match if (20..=24).contains(&number) {crate::gui::dispatch(id,number,args)} else {crate::io::dispatch(id,number,args)} {
