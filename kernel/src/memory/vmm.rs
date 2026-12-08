@@ -171,6 +171,24 @@ impl Mapper {
         unsafe{Self::write(table,i,entry&!(RW|NX));asm!("invlpg [{}]",in(reg)va,options(nostack,preserves_flags));}
         Ok(())
     }
+    /// Called only after AP has reached permanent Rust code and tables.
+    /// Caller must obtain an AP TLB acknowledgement before reporting success.
+    pub(crate) fn retire_ap_code(&mut self,va:u64)->Result<(),&'static str>{
+        if va<PAGE||va>0xfe000||va&4095!=0||
+            (unsafe{read_cr3()}&ADDR)!=self.root||crate::cpu::instructions::read_rflags()&0x200!=0{
+            return Err("AP retirement contract");
+        }
+        let mut table=self.root;
+        for shift in [39,30,21]{
+            let entry=unsafe{Self::read(table,slot(va,shift))};
+            if entry&P==0||entry&(HUGE|4)!=0{return Err("AP retire ancestor");}
+            table=entry&ADDR;if !self.inside(table){return Err("AP retire table");}
+        }
+        let i=slot(va,12);let entry=unsafe{Self::read(table,i)};
+        if entry&ADDR!=va||entry&(P|RW|NX|4)!=P{return Err("AP retire leaf");}
+        unsafe{Self::write(table,i,entry|NX);asm!("invlpg [{}]",in(reg)va,options(nostack,preserves_flags));}
+        Ok(())
+    }
     pub(crate) fn map_heap(&mut self) -> Result<(), &'static str> {
         for i in 0..HEAP_PAGES {
             let pa = memory::allocate_frame().ok_or("out of physical frames")?;
