@@ -21,7 +21,7 @@ fn number(prefix:&[u8],mut n:u64){
     let mut b=[0u8;20];let mut i=b.len();loop{i-=1;b[i]=b'0'+(n%10)as u8;n/=10;if n==0{break;}}
     debug::write(prefix);debug::write(&b[i..]);debug::write(b"\n");
 }
-pub(crate) fn initialize(){
+pub(crate) fn initialize(info:&crate::boot::protocol::AetherBootInfo,mapper:&mut crate::memory::vmm::Mapper){
     let max=cpuid(0,0).eax;let basic=cpuid(1,0);
     let mut logical=if basic.edx&(1<<28)!=0{((basic.ebx>>16)&255).max(1)}else{1};
     let mut apic_id=basic.ebx>>24;
@@ -45,5 +45,78 @@ pub(crate) fn initialize(){
         let value=u64::from(lo)|(u64::from(hi)<<32);
         debug::write(if value&(1<<11)!=0{b"AETHER LOCAL APIC PRESENT ENABLED\n"}else{b"AETHER LOCAL APIC PRESENT DISABLED\n"});
     }else{debug::write(b"AETHER LOCAL APIC UNAVAILABLE\n");}
+    match discover(info,mapper,apic_id){
+        Ok(())=>debug::write(b"AETHER APIC TOPOLOGY FOUNDATION ONLINE\n"),
+        Err(e)=>{debug::write(b"AETHER ACPI APIC UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");}
+    }
     debug::write(b"AETHER SMP FOUNDATION ONLINE BSP ONLY\n");
+}
+
+
+const LAPIC_WINDOW:u64=0x5300_0000;
+fn rdmsr(index:u32)->u64{
+    let lo:u32;let hi:u32;
+    unsafe{asm!("rdmsr",in("ecx")index,out("eax")lo,out("edx")hi,options(nostack,nomem,preserves_flags));}
+    u64::from(lo)|(u64::from(hi)<<32)
+}
+fn discover(info:&crate::boot::protocol::AetherBootInfo,mapper:&mut crate::memory::vmm::Mapper,bsp:u32)->Result<(),&'static str>{
+    use crate::boot::protocol::{VALID_ACPI_TOPOLOGY,VALID_AP_BOOTSTRAP};
+    if info.validity&VALID_ACPI_TOPOLOGY==0{return Err("no validated MADT");}
+    let cpus=&info.acpi_cpus[..info.acpi_cpu_count as usize];
+    let io=&info.acpi_ioapics[..info.acpi_ioapic_count as usize];
+    let isos=&info.acpi_isos[..info.acpi_iso_count as usize];
+    if !cpus.iter().any(|r|r[0]==bsp&&r[2]&1!=0){return Err("BSP absent from enabled MADT CPUs");}
+    for (i,r) in cpus.iter().enumerate(){
+        if r[2]&3==0||cpus[..i].iter().any(|other|other[0]==r[0]){return Err("invalid CPU snapshot");}
+    }
+    for (i,r) in io.iter().enumerate(){
+        if r[1]==0||r[1]&4095!=0||io[..i].iter().any(|other|other[0]==r[0]||other[1]==r[1]||other[2]==r[2]){return Err("invalid IOAPIC snapshot");}
+    }
+    for (i,r) in isos.iter().enumerate(){
+        if r[0]>=16||r[2]&!15!=0||r[2]&3==2||(r[2]>>2)&3==2||isos[..i].iter().any(|other|other[0]==r[0]){
+            return Err("invalid interrupt override snapshot");
+        }
+    }
+    debug::write(b"AETHER ACPI RSDP ROOT MADT VALIDATED\n");
+    let enabled=cpus.iter().filter(|r|r[2]&1!=0).count();
+    number(b"AETHER MADT ENABLED CPUS: ",enabled as u64);
+    number(b"AETHER MADT ONLINE CAPABLE ONLY CPUS: ",cpus.iter().filter(|r|r[2]&3==2).count()as u64);
+    number(b"AETHER MADT IOAPICS: ",io.len()as u64);
+    number(b"AETHER MADT ISA OVERRIDES: ",isos.len()as u64);
+    for r in cpus{number(b"AETHER MADT CPU APIC ID: ",u64::from(r[0]));}
+    for r in io{number(b"AETHER MADT IOAPIC GSI BASE: ",u64::from(r[2]));}
+    // Preserve the PIC/PIT path: this stage neither switches routing nor
+    // enables a local APIC timer or sends an IPI.
+    let mut isa=[0u32;16];
+    for (i,gsi) in isa.iter_mut().enumerate(){*gsi=i as u32;}
+    for r in isos{isa[r[0]as usize]=r[1];}
+    number(b"AETHER MADT IRQ0 GSI: ",u64::from(isa[0]));
+    number(b"AETHER MADT IRQ1 GSI: ",u64::from(isa[1]));
+    if cpuid(1,0).edx&((1<<9)|(1<<5))!=((1<<9)|(1<<5)){return Err("APIC/MSR absent");}
+    let base=rdmsr(0x1b);
+    if base&(1<<11)==0{return Err("local APIC disabled");}
+    let (id,version)=if base&(1<<10)!=0{
+        if cpuid(1,0).ecx&(1<<21)==0{return Err("x2APIC inconsistent");}
+        (rdmsr(0x802)as u32,rdmsr(0x803)as u32)
+    }else{
+        let physical=base&0x000f_ffff_ffff_f000;
+        if physical!=info.acpi_lapic{return Err("MADT/MSR LAPIC mismatch");}
+        mapper.map_mmio(LAPIC_WINDOW,physical)?;
+        let read=|offset:u64|unsafe{core::ptr::read_volatile((LAPIC_WINDOW+offset)as *const u32)};
+        (read(0x20)>>24,read(0x30))
+    };
+    if id!=bsp||version&255==0||version&255==255{return Err("local APIC identity/version");}
+    number(b"AETHER LAPIC VERSION: ",u64::from(version&255));
+    number(b"AETHER LAPIC MAX LVT INDEX: ",u64::from((version>>16)&255));
+    debug::write(b"AETHER BSP LAPIC READ PASS\n");
+    if info.validity&VALID_AP_BOOTSTRAP!=0{
+        let p=info.ap_bootstrap_base;
+        if mapper.physical(p)!=Some(p)||mapper.physical(p+4096)!=Some(p+4096){return Err("AP bootstrap mapping");}
+        number(b"AETHER AP BOOTSTRAP SIPI VECTOR RESERVED: ",p>>12);
+        debug::write(b"AETHER AP BOOTSTRAP PAGES RESERVED NX\n");
+    }else if enabled>1{
+        debug::write(b"AETHER AP BOOTSTRAP RESERVATION UNAVAILABLE\n");
+    }
+    debug::write(b"AETHER IRQ ROUTING PIC PIT UNCHANGED\n");
+    Ok(())
 }
