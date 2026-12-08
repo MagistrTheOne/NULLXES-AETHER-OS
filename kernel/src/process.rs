@@ -91,6 +91,10 @@ pub(crate) fn poll() -> Result<(), &'static str> {
             return Err("process resource leak");
         }
         crate::io::finish_boot_exchange()?;
+        debug::write(b"AETHER X87 SSE PROCESS CONTEXT PASS\n");
+        if crate::xstate::features() & 4 != 0 {
+            debug::write(b"AETHER AVX PROCESS CONTEXT PASS\n");
+        }
         debug::write(b"AETHER ELF BSS AND PRIVATE DATA PASS\n");
         debug::write(b"AETHER USER PREEMPTION SYSCALL SLEEP PASS\n");
         debug::write(b"AETHER USER PROCESS REAP PASS\n");

@@ -10,6 +10,8 @@ mod drivers;
 mod graphics;
 mod input;
 mod net;
+mod netstack;
+mod xstate;
 mod security;
 mod compositor;
 mod io;
@@ -96,12 +98,11 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
         unsafe { cpu::halt_forever() }
     }
     unsafe { interrupts::install_runtime(); }
-    // Until extended context switching exists, trap FPU/SIMD instructions.
-    unsafe {
-        let mut cr0: u64;
-        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        cr0 |= 1 << 3;
-        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
+    if let Err(e) = xstate::initialize() {
+        debug::write(b"AETHER XSTATE INIT FAILED: ");
+        debug::write(e.as_bytes());
+        debug::write(b"\n");
+        unsafe { cpu::halt_forever(); }
     }
     security::initialize();
     io::initialize();

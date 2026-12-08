@@ -277,3 +277,30 @@ Security: existing Ring3/CR3, W^X/NX, CR0.WP, checked copyin/out, guard pages an
 GPU compute/accelerated 3D remain separate work: GPU memory/command submission, DMA isolation, interrupt/fence handling, shader/compute runtimes, graphics/compute APIs, SIMD context support, and larger address spaces. GOP scanout is not a native NVIDIA/AMD GPU driver and does not run CUDA, games or neural models.
 
 Expected boot markers: AETHER GOP SCANOUT DRIVER ONLINE; AETHER FRAMEBUFFER GRAPHICS ENGINE ONLINE; AETHER SECURITY DEFAULT DENY ONLINE; AETHER NETWORK POLICY DENY IP RAW USER ACCESS; AETHER E1000E DRIVER ONLINE; AETHER WINDOW COMPOSITOR ONLINE; AETHER COMPOSITOR FIRST FRAME PRESENTED; AETHER PS2 KEYBOARD ONLINE; AETHER PS2 MOUSE ONLINE. Hardware-dependent: AETHER E1000E TX DMA PASS; AETHER E1000E RX DMA ARP PASS. After keyboard/mouse interaction: AETHER COMPOSITOR INPUT EVENT PASS. Existing VFS/IPC/ELF/AHCI/scheduler markers must still pass. Local compile/QEMU pending.
+
+## STAGE 06.3 / 06.4 / 06.5: bounded IPv4, stateful network policy and CPU extended context
+
+The Intel 82574L driver retains its existing DMA rings and ARP startup, and forwards bounded Ethernet frames to a kernel-owned IPv4 stack. Network stack implements IP header/length/checksum validation, UDP with pseudo-header checksum, DHCP DISCOVER/OFFER/REQUEST/ACK and lease expiration, ICMP echo request/reply to the local gateway, ARP resolution for the local DNS endpoint and a DNS query/response parser for reserved aether.invalid. It does not perform arbitrary name resolution or routing. DHCP accepts only the expected QEMU 10.0.2.15 address and 10.0.2.2 server. DHCP has bounded startup retries and fails closed on lease expiration; renewal/rebinding are not implemented.
+
+A single bounded TCP responder on guest port 8080 accepts only traffic from the learned QEMU gateway address/MAC. SYN/SYN-ACK/ACK, sequence and acknowledgement validation, bounded 512-byte HTTP request accumulation, a fixed response to GET /, FIN/ACK, retransmission and timeout cleanup. This is deliberately not a general TCP implementation: no user sockets, outgoing TCP connections, congestion control, out-of-order buffering, arbitrary HTTP, TLS, or Internet access. QEMU can expose the local service explicitly with -nic user,model=e1000e,restrict=on,hostfwd=tcp:127.0.0.1:18080-:8080. A host request to http://127.0.0.1:18080/ is optional manual acceptance; without host forwarding TCP is not exposed on a host port.
+
+Stateful network policy is default-deny: drop malformed frames, unsupported IP options/fragmentation, unsolicited traffic, unexpected endpoints and transport checksums, mismatched DHCP transaction IDs, ICMP payload/ID and DNS transaction/question; cap ingress processing at 64 frames per 100 PIT ticks; one TCP flow and bounded retransmissions. No raw user access. ARP, DHCP, DNS and TCP are not cryptographically authenticated. Transaction IDs/ISN use TSC-derived values suitable only for the isolated lab; not cryptographic randomness. No Internet-grade firewall, authentication, IDS, IOMMU, VPN, persistent logging or production security claims. DNS/ICMP may be unavailable under restricted QEMU networking.
+
+CPU extended state: initialize x87/FXSR/SSE2, set CR0.MP/NE, clear EM/TS, enable CR4.OSFXSR/OSXMMEXCPT, enable OSXSAVE and XCR0 bits 0/1 plus 2 when AVX and XSAVE are supported. Per-task 64-byte-aligned 4096-byte supervisor area; eager FXSAVE64/FXRSTOR64 fallback or XSAVE64/XRSTOR64 with explicit mask. All slots reset on creation/reap, no state inherited. Compiler remains integer-only soft-float, so IRQ and syscall handlers do not use SIMD outside explicit save/restore. Syscall 15 reports feature mask (1=x87, 2=SSE2, 4=AVX). Existing ELF workers keep different PID values in XMM7, x87 and optional upper YMM6 across their existing IPC block, timer preemption and sleep. Successful worker exits plus previous resource cleanup produce context PASS logs. No AVX512, AMX, arbitrary XSAVE component support, SMP or accelerated GPU compute.
+
+Expected boot markers:
+AETHER NETWORK FIREWALL DEFAULT DENY ONLINE
+AETHER E1000E TX DMA PASS
+AETHER E1000E RX DMA ARP PASS
+AETHER DHCP OFFER ACCEPTED
+AETHER DHCP LEASE PASS 10.0.2.15
+AETHER IPV4 ICMP ECHO PASS (network-dependent)
+AETHER DNS RESPONSE PASS (network-dependent)
+AETHER TCP HANDSHAKE PASS (manual local HTTP request)
+AETHER TCP RESPONSE ACK PASS (manual local HTTP request)
+AETHER FXSAVE CONTEXT ENGINE ONLINE or AETHER XSAVE CONTEXT ENGINE ONLINE
+AETHER X87 SSE2 ENABLED
+AETHER X87 SSE PROCESS CONTEXT PASS
+AETHER AVX ENABLED / AETHER AVX PROCESS CONTEXT PASS (only on an AVX-capable CPU model)
+AETHER USER PROCESS SCHEDULING PASS
+Local compile and QEMU acceptance pending.

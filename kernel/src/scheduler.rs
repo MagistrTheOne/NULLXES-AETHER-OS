@@ -1,4 +1,4 @@
-//! STAGE 04.2: single-BSP, integer-only preemptive kernel scheduler.
+//! Single-BSP preemptive scheduler; kernel is integer-only, user xstate is eager-switched.
 //! All scheduler mutations run with IF=0. No references survive IRET.
 use core::{arch::asm, cell::UnsafeCell, ptr, sync::atomic::{AtomicU64, Ordering}};
 use crate::{context::{self, Frame}, cpu, debug, timer, process, user, memory::vmm};
@@ -84,6 +84,7 @@ fn spawn_at(id: usize, entry: Entry) {
         (*frame).ss = ss as u64;
         (*frame).rsp = rsp as u64;
         (*frame).rflags = 0x202;
+        crate::xstate::reset(id);
         (*core).tasks[id] = Task { state: State::Ready, frame: frame as usize,
             entry: Some(entry), ticks: 0, slice: 0, preemptions: 0, deadline: 0, wait_key: 0, root: 0, pid: 0, exit_code: 0, fault: 0 };
     }
@@ -212,6 +213,9 @@ fn schedule(frame: *mut Frame, tick: bool) -> *mut Frame {
             .unwrap_or_else(|| if old != IDLE && (*core).tasks[old].state == State::Running { old } else { IDLE });
         (*core).tasks[old].slice = 0;
         if next == old { return frame; }
+        // Kernel and interrupt handlers are compiled soft-float. Save the
+        // outgoing hardware state before switching ownership, not lazily.
+        crate::xstate::switch(old, next);
         if (*core).tasks[old].state == State::Running {
             (*core).tasks[old].state = State::Ready;
             if tick && old != IDLE {
@@ -347,6 +351,7 @@ pub(crate) fn run() -> ! {
         debug::write(b"AETHER PREEMPTIVE SCHEDULER ONLINE\n");
         debug::write(b"AETHER QUANTUM 5 TICKS\n");
         debug::write(b"AETHER IDLE TASK READY\n");
+        crate::xstate::enter(IDLE);
         context::aether_enter_frame((*core).tasks[IDLE].frame as *const Frame)
     }
 }
@@ -375,6 +380,7 @@ pub(crate) fn spawn_user(pid: u64, root: u64, rip: u64, rsp: u64) -> Result<usiz
         (*frame).cs = user::USER_CS;
         (*frame).ss = user::USER_SS;
         (*frame).rflags = 0x202;
+        crate::xstate::reset(id);
         (*core).tasks[id] = Task {
             state: State::Ready, frame: frame as usize, entry: None,
             ticks: 0, slice: 0, preemptions: 0, deadline: 0, wait_key: 0,
@@ -394,6 +400,7 @@ pub(crate) fn exited_user(id: usize) -> Option<ExitInfo> {
 }
 pub(crate) fn release_user_slot(id: usize) {
     if exited_user(id).is_none() { fail(b"reap live process"); }
+    crate::xstate::reset(id);
     unsafe { (*CORE.0.get()).tasks[id] = Task::empty(); }
 }
 /// Runtime exception and syscall entry, IF=0.
@@ -435,6 +442,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
                     return schedule(frame, false);
                 } else { (*frame).rax = 0; }
             }
+            15 => (*frame).rax = crate::xstate::features(),
             9..=14 => match crate::io::dispatch(id, number, args) {
                 crate::io::Action::Return(value) => (*frame).rax = value,
                 crate::io::Action::Block(key) => {

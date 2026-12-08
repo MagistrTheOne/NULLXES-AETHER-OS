@@ -37,6 +37,21 @@ aether_worker_code:
     cmp qword ptr [rbx + 8], 0
     jne .Lworker_fail
     mov [rbx + 8], r12
+    # New task must start with zero XMM state and default x87 stack.
+    movq rax, xmm7
+    test rax, rax
+    jne .Lworker_fail
+    movq xmm7, r12
+    fild qword ptr [rbx + 8]
+    mov eax, 15
+    int 0x80
+    mov [rbx + 40], rax
+    test eax, 4
+    jz .Lno_avx_start
+    # Place the distinct PID in the high 128 bits of YMM6 as well.
+    vpxor xmm6, xmm6, xmm6
+    vinsertf128 ymm6, ymm6, xmm7, 1
+.Lno_avx_start:
     cmp r12, 1
     jne .Lipc_reader
     # PID1: write RAMFS, block on peer mailbox, then publish bytes to pipe.
@@ -177,6 +192,20 @@ aether_worker_code:
     jb .Lworker_fail
     cmp [rbx + 8], r12
     jne .Lworker_fail
+    movq rax, xmm7
+    cmp rax, r12
+    jne .Lworker_fail
+    fistp qword ptr [rbx + 48]
+    cmp [rbx + 48], r12
+    jne .Lworker_fail
+    test qword ptr [rbx + 40], 4
+    jz .Lno_avx_end
+    vextractf128 xmm5, ymm6, 1
+    movq rax, xmm5
+    cmp rax, r12
+    jne .Lworker_fail
+    vzeroupper
+.Lno_avx_end:
     mov eax, 7
     int 0x80
     test rax, rax

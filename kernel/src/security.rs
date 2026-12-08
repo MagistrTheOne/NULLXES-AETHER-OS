@@ -33,7 +33,7 @@ pub(crate) fn grant(id:usize,worker:bool){state().rights[id]=if worker{FILE|IPC|
 pub(crate) fn revoke(id:usize){state().rights[id]=0;}
 pub(crate) fn authorize(id:usize,number:u64)->bool{
     let rights=state().rights[id];
-    let allowed=match number{0|2..=8=>true,1=>rights&LOG!=0,9..=12=>rights&FILE!=0,13|14=>rights&IPC!=0,_=>false};
+    let allowed=match number{0|2..=8|15=>true,1=>rights&LOG!=0,9..=12=>rights&FILE!=0,13|14=>rights&IPC!=0,_=>false};
     if !allowed{record(id,number,1);}allowed
 }
 pub(crate) fn file_path(id:usize,path:&[u8],flags:u64)->bool{

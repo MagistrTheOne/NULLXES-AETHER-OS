@@ -1,6 +1,5 @@
 //! Intel 82574L / QEMU e1000e, legacy DMA descriptors, polled RX/TX.
-//! Network policy: no user raw sockets, no IP ingress/egress. Only one
-//! local ARP discovery of the QEMU user-network gateway is allowed.
+//! Kernel-only IPv4 stack, local QEMU network policy; no raw user sockets.
 use core::{cell::UnsafeCell,ptr,sync::atomic::{fence,Ordering}};
 use crate::{debug,memory::vmm::Mapper,pci::{self,Bar},scheduler::IrqGuard};
 const MMIO:u64=0x5100_0000;
@@ -19,7 +18,7 @@ const GATEWAY:[u8;4]=[10,0,2,2];
 #[repr(C,align(4096))]
 struct Page([u8;PAGE]);
 static mut DMA:[Page;PAGES]=[const{Page([0;PAGE])};PAGES];
-struct Nic{base:u64,mac:[u8;6],rx:usize,tx:usize,online:bool,sent:bool,arp_seen:bool,dropped:u64}
+struct Nic{base:u64,mac:[u8;6],rx:usize,tx:usize,online:bool,sent:bool,arp_seen:bool,dropped:u64,stack:crate::netstack::Stack}
 struct Global(UnsafeCell<Option<Nic>>);
 unsafe impl Sync for Global{}
 static NIC:Global=Global(UnsafeCell::new(None));
@@ -85,11 +84,10 @@ fn attach(mapper:&mut Mapper,dev:pci::Device)->Result<Nic,&'static str>{
     set(b,0x400,(1<<1)|(1<<3)|(0x10<<4)|(0x40<<12)); // EN, PSP, CT, COLD
     set(b,0x100,(1<<1)|(1<<15)|(1<<26)); // EN, BAM, SECRC, 2048 bytes
     let _=reg(b,8);
-    Ok(Nic{base:b,mac,rx:0,tx:0,online:true,sent:false,arp_seen:false,dropped:0})
+    Ok(Nic{base:b,mac,rx:0,tx:0,online:true,sent:false,arp_seen:false,dropped:0,stack:crate::netstack::Stack::new(mac)})
 }
 impl Nic{
-    /// Only called with the kernel-generated fixed ARP request; never accepts
-    /// a user-provided frame. Timeout quarantines DMA, without freeing it.
+    /// Kernel-generated frames only. Timeout quarantines DMA.
     fn arp_request(&mut self)->Result<(),&'static str>{
         if !self.online||self.sent{return Err("ARP policy");}
         let mut frame=[0u8;60];
@@ -98,17 +96,24 @@ impl Nic{
         frame[14..22].copy_from_slice(&[0,1,8,0,6,4,0,1]);
         frame[22..28].copy_from_slice(&self.mac);frame[28..32].copy_from_slice(&LOCAL);
         frame[38..42].copy_from_slice(&GATEWAY);
+        self.transmit(&frame)?;
+        self.sent=true;
+        debug::write(b"AETHER E1000E TX DMA PASS\n");
+        Ok(())
+    }
+    fn transmit(&mut self,frame:&[u8])->Result<(),&'static str>{
+        if !self.online||!(60..=1514).contains(&frame.len()){return Err("invalid Ethernet transmit");}
         let i=self.tx;let d=descriptor(TX_RING,i);
         if read8(d,12)&1==0{return Err("TX slot busy");}
         for (j,&v) in frame.iter().enumerate(){write8(buffer(TX_BUF,i),j,v);}
         write16(d,8,frame.len()as u16);write8(d,10,0);write8(d,11,0x0b);
         write8(d,12,0);write8(d,13,0);write16(d,14,0);
-        self.tx=(i+1)%N;self.sent=true;
+        self.tx=(i+1)%N;
         fence(Ordering::SeqCst);set(self.base,0x3818,self.tx as u32);
         if !until(||read8(d,12)&1!=0){self.online=false;return Err("NIC TX timeout");}
         fence(Ordering::SeqCst);
         if read8(d,12)&0x0e!=0{self.online=false;return Err("NIC TX error");}
-        debug::write(b"AETHER E1000E TX DMA PASS\n");Ok(())
+        Ok(())
     }
     fn receive(&mut self){
         if !self.online{return;}
@@ -117,15 +122,17 @@ impl Nic{
             if status&1==0{break;}
             fence(Ordering::SeqCst);
             let n=read16(d,8)as usize;
-            let mut f=[0u8;42];
-            if status&2!=0&&read8(d,13)==0&&(42..=BUF).contains(&n){
-                for (j,b) in f.iter_mut().enumerate(){*b=read8(buffer(RX_BUF,i),j);}
+            let mut f=[0u8;1514];
+            if status&2!=0&&read8(d,13)==0&&(42..=1514).contains(&n){
+                for (j,b) in f[..n].iter_mut().enumerate(){*b=read8(buffer(RX_BUF,i),j);}
                 // Only a response to the sole local ARP request is accepted.
                 if self.sent&&!self.arp_seen&&f[..6]==self.mac&&f[12..22]==[8,6,0,1,8,0,6,4,0,2]
                     &&f[28..32]==GATEWAY&&f[32..38]==self.mac&&f[38..42]==LOCAL&&f[6..12]==f[22..28]
                     &&f[6]&1==0&&f[6..12]!=[0;6]{
-                    self.arp_seen=true;debug::write(b"AETHER E1000E RX DMA ARP PASS\n");
-                }else{self.dropped=self.dropped.saturating_add(1);}
+                    self.arp_seen=true;
+                    let mut mac=[0;6];mac.copy_from_slice(&f[6..12]);self.stack.gateway(mac);
+                    debug::write(b"AETHER E1000E RX DMA ARP PASS\n");
+                }else if !self.stack.receive(&f[..n],crate::timer::ticks()){self.dropped=self.dropped.saturating_add(1);}
             }else{self.dropped=self.dropped.saturating_add(1);}
             write8(d,12,0);write8(d,13,0);write16(d,8,0);
             fence(Ordering::SeqCst);set(self.base,0x2818,i as u32);
@@ -135,7 +142,7 @@ impl Nic{
 }
 pub(crate) fn initialize(mapper:&mut Mapper){
     let _guard=IrqGuard::new();
-    debug::write(b"AETHER NETWORK POLICY DENY IP RAW USER ACCESS\n");
+    debug::write(b"AETHER NETWORK FIREWALL DEFAULT DENY ONLINE\n");
     let Some(dev)=pci::find(0x8086,0x10d3)else{debug::write(b"AETHER E1000E UNAVAILABLE: no 82574L\n");return;};
     match attach(mapper,dev){
         Ok(nic)=>{
@@ -152,4 +159,7 @@ pub(crate) fn poll(){
         if let Err(e)=n.arp_request(){debug::write(b"AETHER E1000E TX UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");}
     }
     n.receive();
+    if let Some(packet)=n.stack.poll(crate::timer::ticks()){
+        if let Err(e)=n.transmit(packet.bytes()){debug::write(b"AETHER NETWORK TX UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");}
+    }
 }
