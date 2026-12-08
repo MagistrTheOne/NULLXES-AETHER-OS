@@ -1,8 +1,14 @@
 #![no_std]
 #![no_main]
 
+mod boot_protocol;
+mod graphics;
 mod memory;
 
+use boot_protocol::{
+    AetherBootInfo, CAP_GOP, PIXEL_BGR, PIXEL_BITMASK, PIXEL_BLT_ONLY, PIXEL_RGB, VALID_DISPLAY_MODE,
+    VALID_FRAMEBUFFER,
+};
 use core::fmt::Write;
 use memory::DiscoveryError;
 use uefi::proto::console::text::Key;
@@ -31,7 +37,7 @@ fn main() -> Status {
     }
 
     let discovery = memory::discover();
-    let output = system::with_stdout(|console| {
+    let output = system::with_stdout(|console| -> core::fmt::Result {
         writeln!(console, "\nAETHER MEMORY DISCOVERY")?;
         match &discovery {
             Ok(info) => {
@@ -60,6 +66,61 @@ fn main() -> Status {
                 writeln!(console, "MEMORY DISCOVERY FAILED: ARITHMETIC OVERFLOW")?;
             }
         }
+        Ok(())
+    });
+
+    if output.is_err() {
+        return Status::DEVICE_ERROR;
+    }
+
+    let mut boot_info = AetherBootInfo::new();
+    let graphics = graphics::discover(&mut boot_info);
+    let output = system::with_stdout(|console| {
+        writeln!(console, "\nAETHER GRAPHICS DISCOVERY")?;
+        let gop_status = if boot_info.capabilities & CAP_GOP != 0 {
+            "AVAILABLE"
+        } else {
+            "UNAVAILABLE"
+        };
+        writeln!(console, "GOP STATUS: {gop_status}")?;
+        if boot_info.validity & VALID_DISPLAY_MODE != 0 {
+            let pixel_format = match boot_info.framebuffer_pixel_format {
+                PIXEL_RGB => "RGB",
+                PIXEL_BGR => "BGR",
+                PIXEL_BITMASK => "BITMASK",
+                PIXEL_BLT_ONLY => "PIXEL BLT ONLY",
+                _ => "UNKNOWN",
+            };
+            writeln!(
+                console,
+                "RESOLUTION: {} x {}",
+                boot_info.framebuffer_width, boot_info.framebuffer_height
+            )?;
+            writeln!(console, "PIXEL FORMAT: {pixel_format}")?;
+        } else {
+            writeln!(console, "RESOLUTION: UNAVAILABLE")?;
+            writeln!(console, "PIXEL FORMAT: UNAVAILABLE")?;
+        }
+        if boot_info.validity & VALID_FRAMEBUFFER != 0 {
+            let size = boot_info.framebuffer_size;
+            if size >= 1024 {
+                let fraction = (size % 1024) * 100 / 1024;
+                writeln!(
+                    console,
+                    "FRAMEBUFFER SIZE: {}.{fraction:02} KiB",
+                    size / 1024
+                )?;
+            } else {
+                writeln!(console, "FRAMEBUFFER SIZE: {size} bytes")?;
+            }
+        } else {
+            writeln!(console, "FRAMEBUFFER SIZE: UNAVAILABLE")?;
+        }
+        if let Err(error) = &graphics {
+            writeln!(console, "GOP DETAIL: {:?}", error.status())?;
+        }
+        writeln!(console, "\nBOOT PROTOCOL VERSION: {}", boot_info.protocol_version)?;
+        writeln!(console, "BOOT PROTOCOL FOUNDATION READY")?;
         writeln!(console, "PRESS ENTER TO RETURN TO UEFI")
     });
 
