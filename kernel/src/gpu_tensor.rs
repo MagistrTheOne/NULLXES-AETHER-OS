@@ -4,7 +4,8 @@
 use super::*;
 use crate::{scheduler,usercopy};
 const SLOTS:usize=scheduler::MAX;
-const CAP:usize=PAGE;
+const CAP:usize=16*PAGE;
+const IO_CHUNK:usize=PAGE;
 pub(super) const BACKING_BYTES:usize=SLOTS*CAP;
 #[repr(C,align(4096))]
 struct TensorBacking([u8;BACKING_BYTES]);
@@ -299,14 +300,14 @@ pub(crate) fn tensor_dispatch(slot:usize,op:u64,a:[u64;6])->u64{
             53|54=>{
                 let b=g.tensor_owned(slot,pid,a[0])?;
                 g.tensor_idle(slot)?;
-                if a[3]==0||a[1].checked_add(a[3]).is_none_or(|end|end>b.bytes as u64){return Err(-22);}
+                if a[3]==0||a[3]>IO_CHUNK as u64||a[1].checked_add(a[3]).is_none_or(|end|end>b.bytes as u64){return Err(-22);}
                 let off=a[1]as usize;let n=a[3]as usize;
                 if op==53{
-                    let mut data=[0u8;CAP];if !usercopy::read(a[2],&mut data[..n]){return Err(-14);}
+                    let mut data=[0u8;IO_CHUNK];if !usercopy::read(a[2],&mut data[..n]){return Err(-14);}
                     g.tensor_upload(slot,off,&data[..n])
                 }else{
                     // Backing is coherent after the last fenced upload/readback.
-                    let mut data=[0u8;CAP];
+                    let mut data=[0u8;IO_CHUNK];
                     for (i,v) in data[..n].iter_mut().enumerate(){*v=unsafe{ptr::read_volatile(page(slot).add(off+i))};}
                     if !usercopy::write(a[2],&data[..n]){return Err(-14);}Ok(n as u64)
                 }
