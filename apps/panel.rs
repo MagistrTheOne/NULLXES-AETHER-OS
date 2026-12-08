@@ -7,7 +7,14 @@ global_asm!(r#"
 .section .text.entry,"ax"
 .global _start
 _start:
-    sub rsp, 672
+    sub rsp, 32
+    # Allocate the real application-owned RGBX backing buffer.
+    mov eax,26
+    mov edi,61440
+    int 0x80
+    test rax,rax
+    jle .Lerror
+    mov r15,rax
     mov eax,20
     mov edi,160
     mov esi,96
@@ -18,6 +25,8 @@ _start:
 .Lredraw:
     xor r13d,r13d
 .Lrow:
+    imul ebx,r13d,640
+    lea rbx,[r15+rbx]
     xor r14d,r14d
 .Lpixel:
     mov eax,r14d
@@ -39,13 +48,13 @@ _start:
 .Lgold:
     mov eax,0xd4af37
 .Lstore:
-    mov [rsp+r14*4],eax
+    mov [rbx+r14*4],eax
     inc r14d
     cmp r14d,160
     jb .Lpixel
     mov eax,21
     imul edi,r13d,160
-    mov rsi,rsp
+    mov rsi,rbx
     mov edx,160
     int 0x80
     cmp rax,160
@@ -58,13 +67,13 @@ _start:
     test rax,rax
     jnz .Lerror
     mov eax,23
-    lea rdi,[rsp+640]
+    mov rdi,rsp
     int 0x80
     cmp rax,1
     jne .Lerror
-    cmp dword ptr [rsp+640],1
+    cmp dword ptr [rsp],1
     jne .Lchange
-    cmp dword ptr [rsp+644],1
+    cmp dword ptr [rsp+4],1
     je .Lexit
 .Lchange:
     xor r12d,0x00a08020
@@ -73,6 +82,12 @@ _start:
     int 0x80
     jmp .Lredraw
 .Lexit:
+    mov eax,27
+    mov rdi,r15
+    mov esi,61440
+    int 0x80
+    test rax,rax
+    jnz .Lerror
     xor edi,edi
     jmp .Lfinish
 .Lerror:
