@@ -304,3 +304,11 @@ AETHER X87 SSE PROCESS CONTEXT PASS
 AETHER AVX ENABLED / AETHER AVX PROCESS CONTEXT PASS (only on an AVX-capable CPU model)
 AETHER USER PROCESS SCHEDULING PASS
 Local compile and QEMU acceptance pending.
+
+## STAGE 06.6 / 06.7 / 06.8a: VirtIO GPU 2D backend
+
+Optional secondary VirtIO-GPU PCI device (1af4:1050), modern common and notify configuration capabilities, UC MMIO, VERSION_1 negotiation, eight-descriptor split control queue with one command in flight and polled fenced completions. Permanently reserved contiguous DMA32 command and pixel backing areas, physical translation verified page by page. One kernel-owned resource up to 800x600, B8G8R8X8 format, display-info query, resource creation, attach backing, set scanout, transfer and flush. The existing GOP compositor remains active; dirty rectangles are scaled into the optional GPU resource. Timeouts quarantine the device and its reserved DMA areas. No user command submission or raw DMA access.
+
+Manual QEMU configuration: retain the known working -vga std and add -device virtio-gpu-pci as a secondary display device. Expected GPU markers: AETHER VIRTIO GPU DISPLAY INFO PASS; AETHER GPU RESOURCE DMA BACKING PASS; AETHER GPU FENCED COMMAND QUEUE PASS; AETHER VIRTIO GPU 2D DRIVER ONLINE; AETHER GPU COMPOSITOR SCANOUT PASS. If absent or unavailable, GOP continues independently. Compilation and runtime validation pending.
+
+This is a bounded 2D transport foundation, not a general-purpose GPU memory allocator, VRAM manager, IOMMU, native NVIDIA/AMD driver, accelerated 3D renderer or compute runtime. No VirGL/Venus, Vulkan, CUDA, shaders or GPU ML execution yet. Previous stage logs confirm XSAVE, AVX, SMEP, DHCP and ICMP; DNS timed out and TCP/HTTP was not exercised.
