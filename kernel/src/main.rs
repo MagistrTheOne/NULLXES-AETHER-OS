@@ -18,6 +18,8 @@ mod compositor;
 mod io;
 mod pci;
 mod storage;
+mod diskfs;
+mod gui;
 mod elf;
 mod process;
 mod interrupts;
@@ -109,6 +111,8 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
     io::initialize();
     graphics::initialize(info);
     storage::initialize(&mut mapper);
+    diskfs::initialize();
+    gui::initialize();
     net::initialize(&mut mapper);
     gpu::initialize(&mut mapper);
     compositor::initialize();
