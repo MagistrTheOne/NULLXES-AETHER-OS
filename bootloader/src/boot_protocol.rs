@@ -13,6 +13,7 @@ pub(crate) const VALID_DISPLAY_MODE: u64 = 1 << 1;
 pub(crate) const VALID_FRAMEBUFFER: u64 = 1 << 2;
 pub(crate) const VALID_PRELIMINARY_MEMORY_MAP: u64 = 1 << 3;
 pub(crate) const VALID_ACPI_TOPOLOGY: u64 = 1 << 4;
+pub(crate) const VALID_AP_BOOTSTRAP: u64 = 1 << 5;
 
 pub(crate) const PIXEL_RGB: u32 = 0;
 pub(crate) const PIXEL_BGR: u32 = 1;
@@ -58,6 +59,7 @@ pub(crate) struct AetherBootInfo {
     pub acpi_ioapics: [[u32;3];8],
     // ISA override: source IRQ, GSI, flags.
     pub acpi_isos: [[u32;3];16],
+    pub ap_bootstrap_base: u64,
 }
 
 impl AetherBootInfo {
@@ -84,7 +86,7 @@ impl AetherBootInfo {
             reserved_mask: 0,
             acpi_rsdp:0, acpi_madt:0, acpi_lapic:0, acpi_flags:0,
             acpi_cpu_count:0, acpi_ioapic_count:0, acpi_iso_count:0,
-            acpi_cpus:[[0;3];64],acpi_ioapics:[[0;3];8],acpi_isos:[[0;3];16],
+            acpi_cpus:[[0;3];64],acpi_ioapics:[[0;3];8],acpi_isos:[[0;3];16],ap_bootstrap_base:0,
         }
     }
 }
