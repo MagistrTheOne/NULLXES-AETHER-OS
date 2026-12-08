@@ -1,7 +1,7 @@
 //! BSP VFS, RAMFS, named pipe and bounded PID mailboxes.
 //! Operations run with IF=0. No borrowed kernel state or user pointer is
 //! retained across a blocked syscall; the scheduler retries INT 0x80.
-use core::{cell::UnsafeCell, ptr};
+use core::{cell::UnsafeCell};
 use crate::{debug, memory::vmm, scheduler};
 const N: usize = 16;
 const FDS: usize = 8;
@@ -267,13 +267,11 @@ impl State {
     }
 }
 fn copyin(src: u64, dest: &mut [u8]) -> bool {
-    if !vmm::user_access(src, dest.len() as u64, false) { return false; }
-    unsafe { ptr::copy_nonoverlapping(src as *const u8, dest.as_mut_ptr(), dest.len()); }
-    true
+    crate::usercopy::read(src,dest)
 }
 fn copyout(dest: u64, bytes: &[u8]) {
     // All callers validate the entire destination before mutating any state.
-    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, bytes.len()); }
+    assert!(crate::usercopy::write(dest,bytes));
 }
 pub(crate) fn initialize() {
     let s = state();
