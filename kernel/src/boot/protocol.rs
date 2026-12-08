@@ -3,9 +3,10 @@
 use core::mem::{align_of, offset_of, size_of};
 
 const MAGIC: u64 = u64::from_le_bytes(*b"AETHERBI");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const VALID_FINAL_MEMORY_MAP: u64 = 1 << 0;
 const VALID_PRELIMINARY_MEMORY_MAP: u64 = 1 << 3;
+pub(crate) const VALID_ACPI_TOPOLOGY: u64 = 1 << 4;
 
 #[repr(C)]
 pub struct AetherBootInfo {
@@ -28,16 +29,33 @@ pub struct AetherBootInfo {
     pub green_mask: u32,
     pub blue_mask: u32,
     pub reserved_mask: u32,
+
+    // Version 2: validated firmware topology snapshot; addresses are diagnostic.
+    pub acpi_rsdp: u64,
+    pub acpi_madt: u64,
+    pub acpi_lapic: u64,
+    pub acpi_flags: u32,
+    pub acpi_cpu_count: u32,
+    pub acpi_ioapic_count: u32,
+    pub acpi_iso_count: u32,
+    // CPU: APIC ID, ACPI UID, MADT flags.
+    pub acpi_cpus: [[u32;3];64],
+    // I/O APIC: ID, MMIO physical base, GSI base.
+    pub acpi_ioapics: [[u32;3];8],
+    // ISA override: source IRQ, GSI, flags.
+    pub acpi_isos: [[u32;3];16],
 }
 
 const _: () = {
-    assert!(size_of::<AetherBootInfo>() == 104);
+    assert!(size_of::<AetherBootInfo>() == 1200);
     assert!(align_of::<AetherBootInfo>() == 8);
     assert!(offset_of!(AetherBootInfo, validity) == 24);
     assert!(offset_of!(AetherBootInfo, memory_map_address) == 32);
     assert!(offset_of!(AetherBootInfo, framebuffer_address) == 56);
     assert!(offset_of!(AetherBootInfo, framebuffer_pixel_format) == 84);
     assert!(offset_of!(AetherBootInfo, reserved_mask) == 100);
+    assert!(offset_of!(AetherBootInfo, acpi_rsdp) == 104);
+    assert!(offset_of!(AetherBootInfo, acpi_cpus) == 144);
 };
 
 /// # Safety
@@ -62,6 +80,8 @@ pub(crate) unsafe fn validate(ptr: *const AetherBootInfo) -> bool {
     info.magic == MAGIC
         && info.protocol_version == VERSION
         && info.structure_size == size_of::<AetherBootInfo>() as u32
+        && info.acpi_cpu_count <= 64 && info.acpi_ioapic_count <= 8 && info.acpi_iso_count <= 16
+        && (info.validity & VALID_ACPI_TOPOLOGY == 0 || (info.acpi_cpu_count != 0 && info.acpi_lapic != 0 && info.acpi_lapic & 4095 == 0 && info.acpi_lapic < PHYSICAL_END))
         && info.validity & VALID_FINAL_MEMORY_MAP != 0
         && info.validity & VALID_PRELIMINARY_MEMORY_MAP == 0
         && info.memory_map_address != 0
