@@ -7,6 +7,7 @@ const VERSION: u32 = 2;
 const VALID_FINAL_MEMORY_MAP: u64 = 1 << 0;
 const VALID_PRELIMINARY_MEMORY_MAP: u64 = 1 << 3;
 pub(crate) const VALID_ACPI_TOPOLOGY: u64 = 1 << 4;
+pub(crate) const VALID_AP_BOOTSTRAP: u64 = 1 << 5;
 
 #[repr(C)]
 pub struct AetherBootInfo {
@@ -44,10 +45,11 @@ pub struct AetherBootInfo {
     pub acpi_ioapics: [[u32;3];8],
     // ISA override: source IRQ, GSI, flags.
     pub acpi_isos: [[u32;3];16],
+    pub ap_bootstrap_base: u64,
 }
 
 const _: () = {
-    assert!(size_of::<AetherBootInfo>() == 1200);
+    assert!(size_of::<AetherBootInfo>() == 1208);
     assert!(align_of::<AetherBootInfo>() == 8);
     assert!(offset_of!(AetherBootInfo, validity) == 24);
     assert!(offset_of!(AetherBootInfo, memory_map_address) == 32);
@@ -56,6 +58,7 @@ const _: () = {
     assert!(offset_of!(AetherBootInfo, reserved_mask) == 100);
     assert!(offset_of!(AetherBootInfo, acpi_rsdp) == 104);
     assert!(offset_of!(AetherBootInfo, acpi_cpus) == 144);
+    assert!(offset_of!(AetherBootInfo, ap_bootstrap_base) == 1200);
 };
 
 /// # Safety
@@ -82,6 +85,7 @@ pub(crate) unsafe fn validate(ptr: *const AetherBootInfo) -> bool {
         && info.structure_size == size_of::<AetherBootInfo>() as u32
         && info.acpi_cpu_count <= 64 && info.acpi_ioapic_count <= 8 && info.acpi_iso_count <= 16
         && (info.validity & VALID_ACPI_TOPOLOGY == 0 || (info.acpi_cpu_count != 0 && info.acpi_lapic != 0 && info.acpi_lapic & 4095 == 0 && info.acpi_lapic < PHYSICAL_END))
+        && (info.validity & VALID_AP_BOOTSTRAP == 0 || (info.ap_bootstrap_base >= 4096 && info.ap_bootstrap_base & 4095 == 0 && info.ap_bootstrap_base <= 0xfe000))
         && info.validity & VALID_FINAL_MEMORY_MAP != 0
         && info.validity & VALID_PRELIMINARY_MEMORY_MAP == 0
         && info.memory_map_address != 0
