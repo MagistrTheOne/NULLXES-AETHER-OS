@@ -326,6 +326,13 @@ pub(crate) fn dispatch(id: usize, number: u64, a: [u64;6]) -> Action {
         12 => match s.close(id, a[0] as usize) { Ok(()) => ok(0), Err(e) => err(e) },
         13 => s.send(id, a[0], a[1], a[2] as usize),
         14 => s.recv(id, a[0], a[1] as usize, a[2]),
+        25=>{
+            let mut p=[0u8;64];
+            if a[1]==0||a[1]>64||!copyin(a[0],&mut p[..a[1]as usize])||!vmm::user_access(a[3],64,true){return err(EFAULT);}
+            let entry=match s.user_entry(scheduler::user_pid(id),&p[..a[1]as usize],a[2]as usize){Ok(Some(e))=>e,Ok(None)=>return ok(0),Err(e)=>return err(e)};
+            let mut b=[0u8;64];b[..4].copy_from_slice(&u32::from(entry.kind).to_le_bytes());b[4..8].copy_from_slice(&(entry.len as u32).to_le_bytes());
+            b[8..16].copy_from_slice(&(entry.size as u64).to_le_bytes());b[16..64].copy_from_slice(&entry.name);copyout(a[3],&b);ok(1)
+        }
         16..=19=>{
             let mut p=[0u8;64];let mut q=[0u8;64];
             if a[1]==0||a[1]>64||!copyin(a[0],&mut p[..a[1]as usize]){return err(EFAULT);}
@@ -421,7 +428,7 @@ impl State{
         Ok(id)
     }
     fn mutate(&mut self,pid:u64,op:u64,path:&[u8],dest:&[u8],mode:u64)->Result<(),i64>{
-        if op==16||op==25{return self.create(path,pid,op==16).map(|_|());}
+        if op==16||op==100{return self.create(path,pid,op==16).map(|_|());}
         let (mount,name)=resolve(path).ok_or(EINVAL)?;
         if mount!=Mount::Tmp{return Err(EROFS);}
         if name==b"shared"{return Err(-13);} // protected boot IPC file
@@ -490,4 +497,52 @@ pub(crate) fn list_path(path:&[u8],out:&mut[DesktopEntry;16])->Result<usize,&'st
         (e.kind,e.size)=match &n.kind{Kind::Dir=>(4,0),Kind::Ram{len,..}=>(2,*len),_=>(0,0)};
         count+=1;
     }Ok(count)
+}
+
+
+impl State{
+    fn user_entry(&self,pid:u64,path:&[u8],index:usize)->Result<Option<DesktopEntry>,i64>{
+        if path.eq_ignore_ascii_case(b"/disk/apps")||path.get(..11).is_some_and(|p|p.eq_ignore_ascii_case(b"/disk/apps/")){
+            let mut entries=[crate::diskfs::Entry::EMPTY;16];
+            let n=crate::diskfs::list(path,&mut entries).map_err(|_|-5i64)?;
+            if index>=n{return Ok(None);}
+            let e=entries[index];let mut d=DesktopEntry::EMPTY;
+            d.name[..e.len].copy_from_slice(&e.name[..e.len]);d.len=e.len;d.size=e.file.size as usize;d.kind=if e.file.dir{4}else{5};return Ok(Some(d));
+        }
+        let prefix=if path==b"/tmp"{&b""[..]}else{
+            let (m,name)=resolve(path).ok_or(EINVAL)?;
+            if m!=Mount::Tmp{return Err(-13);}
+            self.parents(name,pid,false)?;
+            let node=&self.nodes[self.find(m,name).ok_or(ENOENT)?];
+            if !matches!(node.kind,Kind::Dir){return Err(-20);}
+            if !Self::perm(node,pid,5){return Err(-13);}
+            name
+        };
+        let mut count=0;
+        for n in &self.nodes{
+            if n.mount!=Mount::Tmp||matches!(n.kind,Kind::Empty){continue;}
+            let name=&n.name[..n.len];
+            let tail=if prefix.is_empty(){name}else{
+                let Some(v)=name.strip_prefix(prefix).and_then(|p|p.strip_prefix(b"/"))else{continue;};v
+            };
+            if tail.is_empty()||tail.contains(&b'/'){continue;}
+            if count!=index{count+=1;continue;}
+            let mut e=DesktopEntry::EMPTY;e.name[..tail.len()].copy_from_slice(tail);e.len=tail.len();
+            (e.kind,e.size)=match &n.kind{Kind::Dir=>(4,0),Kind::Ram{len,..}=>(2,*len),_=>return Err(EINVAL)};
+            return Ok(Some(e));
+        }
+        Ok(None)
+    }
+}
+pub(crate) fn desktop_write(path:&[u8],data:&[u8])->Result<(),i64>{
+    let _g=scheduler::IrqGuard::new();
+    let (m,name)=resolve(path).ok_or(EINVAL)?;
+    if m!=Mount::Tmp{return Err(EROFS);}
+    if name==b"shared"{return Err(-13);}
+    if data.len()>FILE_BYTES{return Err(ENOSPC);}
+    let s=state();let i=s.find(m,name).ok_or(ENOENT)?;
+    match &mut s.nodes[i].kind{
+        Kind::Ram{len,bytes}=>{bytes.fill(0);bytes[..data.len()].copy_from_slice(data);*len=data.len();Ok(())}
+        _=>Err(-21),
+    }
 }
