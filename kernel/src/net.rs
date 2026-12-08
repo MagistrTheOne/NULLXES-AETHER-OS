@@ -18,7 +18,7 @@ const GATEWAY:[u8;4]=[10,0,2,2];
 #[repr(C,align(4096))]
 struct Page([u8;PAGE]);
 static mut DMA:[Page;PAGES]=[const{Page([0;PAGE])};PAGES];
-struct Nic{base:u64,mac:[u8;6],rx:usize,tx:usize,online:bool,sent:bool,arp_seen:bool,dropped:u64,stack:crate::netstack::Stack}
+struct Nic{base:u64,mac:[u8;6],rx:usize,tx:usize,online:bool,sent:bool,arp_seen:bool,link:bool,arp_deadline:u64,dropped:u64,stack:crate::netstack::Stack}
 struct Global(UnsafeCell<Option<Nic>>);
 unsafe impl Sync for Global{}
 static NIC:Global=Global(UnsafeCell::new(None));
@@ -84,7 +84,7 @@ fn attach(mapper:&mut Mapper,dev:pci::Device)->Result<Nic,&'static str>{
     set(b,0x400,(1<<1)|(1<<3)|(0x10<<4)|(0x40<<12)); // EN, PSP, CT, COLD
     set(b,0x100,(1<<1)|(1<<15)|(1<<26)); // EN, BAM, SECRC, 2048 bytes
     let _=reg(b,8);
-    Ok(Nic{base:b,mac,rx:0,tx:0,online:true,sent:false,arp_seen:false,dropped:0,stack:crate::netstack::Stack::new(mac)})
+    Ok(Nic{base:b,mac,rx:0,tx:0,online:true,sent:false,arp_seen:false,link:false,arp_deadline:0,dropped:0,stack:crate::netstack::Stack::new(mac)})
 }
 impl Nic{
     /// Kernel-generated frames only. Timeout quarantines DMA.
@@ -155,11 +155,29 @@ pub(crate) fn initialize(mapper:&mut Mapper){
 pub(crate) fn poll(){
     let _guard=IrqGuard::new();
     let Some(n)= (unsafe{&mut *NIC.0.get()}).as_mut()else{return;};
-    if n.online&&!n.sent&&reg(n.base,8)&2!=0{
+    let now=crate::timer::ticks();
+    let link=n.online&&reg(n.base,8)&2!=0;
+    if link!=n.link{
+        n.link=link;n.sent=false;n.arp_seen=false;n.arp_deadline=now;
+        n.stack=crate::netstack::Stack::new(n.mac);
+        debug::write(if link{b"AETHER NETWORK LINK UP\n"}else{b"AETHER NETWORK LINK DOWN\n"});
+    }
+    if !link{return;}
+    if !n.arp_seen&&now.wrapping_sub(n.arp_deadline)<1u64<<63{
+        n.sent=false;n.arp_deadline=now.wrapping_add(300);
         if let Err(e)=n.arp_request(){debug::write(b"AETHER E1000E TX UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");}
     }
     n.receive();
     if let Some(packet)=n.stack.poll(crate::timer::ticks()){
         if let Err(e)=n.transmit(packet.bytes()){debug::write(b"AETHER NETWORK TX UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");}
     }
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) struct Status{pub level:u8,pub dns_failed:bool}
+pub(crate) fn status()->Status{
+    let _guard=IrqGuard::new();
+    let Some(n)=(unsafe{&*NIC.0.get()}).as_ref()else{return Status{level:0,dns_failed:false};};
+    if !n.online||!n.link||reg(n.base,8)&2==0{return Status{level:0,dns_failed:false};}
+    Status{level:n.stack.status(crate::timer::ticks()),dns_failed:n.stack.dns_failed()}
 }
