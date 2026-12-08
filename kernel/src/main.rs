@@ -111,7 +111,7 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
     }
     security::initialize();
     usercopy::enable();
-    smp::initialize();
+    smp::initialize(info,&mut mapper);
     io::initialize();
     graphics::initialize(info);
     storage::initialize(&mut mapper);
