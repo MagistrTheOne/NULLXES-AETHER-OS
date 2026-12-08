@@ -14,6 +14,8 @@ mod net;
 mod netstack;
 mod xstate;
 mod security;
+mod usercopy;
+mod smp;
 mod compositor;
 mod io;
 mod pci;
@@ -108,6 +110,8 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
         unsafe { cpu::halt_forever(); }
     }
     security::initialize();
+    usercopy::enable();
+    smp::initialize();
     io::initialize();
     graphics::initialize(info);
     storage::initialize(&mut mapper);
