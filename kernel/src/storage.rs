@@ -192,3 +192,8 @@ pub(crate) fn initialize(mapper: &mut Mapper) {
         Err(e) => { debug::write(b"AETHER AHCI UNAVAILABLE: "); debug::write(e.as_bytes()); debug::write(b"\n"); }
     }
 }
+
+pub(crate) fn capacity()->Option<u64>{
+    let _guard=IrqGuard::new();
+    unsafe{(&*DISK.0.get()).as_ref().filter(|d|d.online).map(|d|d.sectors)}
+}
