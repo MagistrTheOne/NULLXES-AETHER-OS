@@ -174,16 +174,17 @@ fn execute(s:&mut Scene){
     else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");}
     else if c==b"version"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
-    else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);}
+    else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 16 MiB / anonymous 8 MiB");}
     else if c==b"net"{
         let mut l=Line::from(b"Status: ");let _=l.write_str(core::str::from_utf8(net_label(s)).unwrap_or(""));push(s,l);
         say(s,if s.net.level>=3{b"IPv4: 10.0.2.15 / E1000E NAT"}else{b"IPv4: not assigned"});
         say(s,if s.net.dns_failed{b"DNS: failed"}else if s.net.level>=5{b"DNS: A answer"}else{b"DNS: pending"});
     }
     else if c==b"shm"{
-        let (objects,maps)=crate::shared::status();
-        let mut l=Line::EMPTY;let _=write!(l,"Shared pages: {} / 8",objects);push(s,l);
-        let mut l=Line::EMPTY;let _=write!(l,"Active user mappings: {}",maps);push(s,l);
+        let (objects,pages,maps)=crate::shared::status();
+        let mut l=Line::EMPTY;let _=write!(l,"Shared objects: {} / 8",objects);push(s,l);
+        let mut l=Line::EMPTY;let _=write!(l,"Physical pages: {} / 2048",pages);push(s,l);
+        let mut l=Line::EMPTY;let _=write!(l,"Mapped page references: {}",maps);push(s,l);
     }
     else if c==b"cpu"{
         let (ap,bsp_jobs,ap_jobs)=crate::work::cpu_status();
