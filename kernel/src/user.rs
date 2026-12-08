@@ -1,7 +1,7 @@
 //! STAGE 04.3: bounded Ring 3 bootstrap and negative privilege tests.
 //! Runs before IRQ0 is armed; not a schedulable process or general syscall ABI.
 use core::{arch::{asm, global_asm}, ptr, sync::atomic::{AtomicU64, Ordering}};
-use crate::{cpu, debug, memory::vmm::Mapper};
+use crate::{cpu, debug, syscall, memory::vmm::Mapper};
 
 pub(crate) const USER_BASE: u64 = 0x4000_0000_0000;
 const STACK: u64 = USER_BASE + 0x2000; // unmapped guard page below
@@ -20,6 +20,7 @@ static mut AETHER_USER_RETURN_RSP: u64 = 0;
 #[unsafe(no_mangle)]
 static mut AETHER_USER_KERNEL_SS: u16 = 0;
 static PHASE: AtomicU64 = AtomicU64::new(0);
+static EXIT_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
 #[repr(C)]
 struct Trap {
     r15: u64, r14: u64, r13: u64, r12: u64, r11: u64, r10: u64, r9: u64, r8: u64,
@@ -36,7 +37,6 @@ unsafe extern "sysv64" {
     static aether_user_pf_resume: u8;
     static aether_user_gp: u8;
     static aether_user_gp_resume: u8;
-    static aether_user_done_resume: u8;
 }
 fn offset(label: *const u8) -> u64 {
     label as u64 - unsafe { ptr::addr_of!(aether_user_start) } as u64
@@ -92,7 +92,8 @@ pub(crate) fn validate(mapper: &mut Mapper) -> Result<(), &'static str> {
     debug::write(b"AETHER USER RX RW-NX MAPPINGS READY\n");
     PHASE.store(1, Ordering::Relaxed);
     unsafe { aether_enter_user(USER_BASE, TOP); }
-    if PHASE.load(Ordering::Relaxed) != 5 { return Err("incomplete user validation"); }
+    if PHASE.load(Ordering::Relaxed) != 5 || EXIT_CODE.load(Ordering::Relaxed) != 0 { return Err("incomplete user validation or nonzero exit"); }
+    debug::write(b"AETHER SYSCALL ABI VALIDATION PASS\n");
     debug::write(b"AETHER RING3 VALIDATION PASS\n");
     Ok(())
 }
@@ -100,7 +101,7 @@ pub(crate) fn validate(mapper: &mut Mapper) -> Result<(), &'static str> {
 // All gates enter with IF=0. Assembly supplies vector and normalized error.
 #[unsafe(no_mangle)]
 extern "sysv64" fn aether_user_trap(frame: &mut Trap, vector: u64) -> u64 {
-    if frame.cs != USER_CS || frame.ss != USER_SS || frame.rsp != TOP
+    if frame.cs != USER_CS || frame.ss != USER_SS || frame.rsp < STACK || frame.rsp > TOP
         || frame.flags & (0x3000 | 0x200) != 0 {
         fail(b"invalid user trap frame");
     }
@@ -125,11 +126,17 @@ extern "sysv64" fn aether_user_trap(frame: &mut Trap, vector: u64) -> u64 {
             debug::write(b"AETHER USER PRIVILEGED CLI DENIED PASS\n");
             PHASE.store(4, Ordering::Relaxed);
         }
-        (128, 4) if frame.rax == 0x9abc &&
-            frame.rip == USER_BASE + offset(unsafe { ptr::addr_of!(aether_user_done_resume) }) => {
-            PHASE.store(5, Ordering::Relaxed);
-            debug::write(b"AETHER USER RETURN TO KERNEL PASS\n");
-            return 1;
+        (128, 4) => {
+            let args = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9];
+            match syscall::dispatch(frame.rax, args) {
+                syscall::Outcome::Return(value) => frame.rax = value,
+                syscall::Outcome::Exit(code) => {
+                    EXIT_CODE.store(code as u64, Ordering::Relaxed);
+                    PHASE.store(5, Ordering::Relaxed);
+                    debug::write(b"AETHER USER RETURN TO KERNEL PASS\n");
+                    return 1;
+                }
+            }
         }
         _ => fail(b"unexpected user trap"),
     }
@@ -276,12 +283,87 @@ aether_user_gp:
     cli
 .globl aether_user_gp_resume
 aether_user_gp_resume:
-    mov eax, 0x9abc
+    # ABI version
+    xor eax, eax
     int 0x80
-.globl aether_user_done_resume
-aether_user_done_resume:
+    cmp rax, 1
+    jne .Luser_fail
+    # Unknown syscall must return -ENOSYS
+    mov eax, 0xffff
+    int 0x80
+    cmp rax, -38
+    jne .Luser_fail
+    # Supervisor pointer, unmapped guard, cross-page and overflow rejection
+    mov eax, 1
+    mov edi, 0x200000
+    mov esi, 8
+    int 0x80
+    cmp rax, -14
+    jne .Luser_fail
+    mov eax, 1
+    movabs rdi, 0x400000001000
+    mov esi, 8
+    int 0x80
+    cmp rax, -14
+    jne .Luser_fail
+    mov eax, 1
+    movabs rdi, 0x400000000fff
+    mov esi, 2
+    int 0x80
+    cmp rax, -14
+    jne .Luser_fail
+    mov eax, 1
+    mov rdi, -4
+    mov esi, 8
+    int 0x80
+    cmp rax, -14
+    jne .Luser_fail
+    mov eax, 1
+    mov esi, 257
+    int 0x80
+    cmp rax, -22
+    jne .Luser_fail
+    # Copyout to RX code must fail.
+    mov eax, 4
+    movabs rdi, 0x400000000000
+    int 0x80
+    cmp rax, -14
+    jne .Luser_fail
+    # Copyout to stack must succeed and update user memory.
+    sub rsp, 16
+    mov qword ptr [rsp], 0
+    mov eax, 4
+    mov rdi, rsp
+    int 0x80
+    test rax, rax
+    jne .Luser_fail
+    cmp qword ptr [rsp], 1
+    jne .Luser_fail
+    add rsp, 16
+    mov eax, 3
+    int 0x80
+    movabs rbx, 0x400000000000
+    cmp rax, rbx
+    jne .Luser_fail
+    # Valid bounded copyin, from the sealed RX page.
+    mov eax, 1
+    lea rdi, [rip + .Labi_message]
+    mov esi, .Labi_message_end - .Labi_message
+    int 0x80
+    cmp rax, .Labi_message_end - .Labi_message
+    jne .Luser_fail
+    mov eax, 2
+    xor edi, edi
+    int 0x80
+.Luser_fail:
+    mov eax, 2
+    mov edi, 1
+    int 0x80
 .Luser_bad:
     ud2
+.Labi_message:
+    .ascii "AETHER USER SYSCALL COPYIN COPYOUT PASS\n"
+.Labi_message_end:
 .globl aether_user_end
 aether_user_end:
 "#);

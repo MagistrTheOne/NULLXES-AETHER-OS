@@ -12,6 +12,7 @@ mod panic;
 mod runtime;
 mod scheduler;
 mod sync;
+mod syscall;
 mod timer;
 mod user;
 

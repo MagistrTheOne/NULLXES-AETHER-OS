@@ -165,3 +165,29 @@ impl Mapper {
         Ok(())
     }
 }
+
+
+/// Validate every page of a bounded user range against the active page tables.
+/// Only the reserved user region is accepted. All levels must be present and
+/// user-accessible, and writable for copyout. No huge pages. BSP/IF=0 only,
+/// with no concurrent page-table mutations or SMAP in this bootstrap.
+pub(crate) fn user_access(address: u64, length: u64, writable: bool) -> bool {
+    if length == 0 { return true; }
+    let Some(end) = address.checked_add(length - 1) else { return false; };
+    let base = crate::user::USER_BASE;
+    if address < base || end >= base + 0x20_0000 { return false; }
+    let root = unsafe { read_cr3() } & ADDR;
+    let need = P | 4 | if writable { RW } else { 0 };
+    let mut va = address & !(PAGE - 1);
+    loop {
+        let mut table = root;
+        for shift in [39, 30, 21, 12] {
+            if table < root || table >= root + ARENA as u64 * PAGE { return false; }
+            let entry = unsafe { Mapper::read(table, slot(va, shift)) };
+            if entry & need != need || (shift != 12 && entry & HUGE != 0) { return false; }
+            table = entry & ADDR;
+        }
+        if va >= end & !(PAGE - 1) { return true; }
+        va += PAGE;
+    }
+}
