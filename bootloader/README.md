@@ -1,7 +1,7 @@
-# NULLXES ÆTHER OS — STAGE 02
+# NULLXES ÆTHER OS — STAGE 02.3
 
 Минимальное EFI-приложение для x86_64. Оно выводит сообщения в текстовую
-консоль прошивки и возвращает управление вызывающей EFI-среде.
+консоль прошивки, ожидает Enter и возвращает управление вызывающей EFI-среде.
 
 ## Ручная сборка в Windows PowerShell 5.1
 
@@ -30,7 +30,8 @@ Copy-Item -LiteralPath '.\target\x86_64-unknown-uefi\release\aether-bootloader.e
 NULLXES AETHER BOOTLOADER v0.1.0
 UEFI INITIALIZED
 BOOT ENVIRONMENT READY
+PRESS ENTER TO RETURN TO UEFI
 ```
 
-После вывода приложение сразу завершится. Интерфейс прошивки может
+Другие клавиши игнорируются. После Enter интерфейс прошивки может
 перерисовать экран при возврате.
