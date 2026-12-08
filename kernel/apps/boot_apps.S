@@ -37,6 +37,114 @@ aether_worker_code:
     cmp qword ptr [rbx + 8], 0
     jne .Lworker_fail
     mov [rbx + 8], r12
+    cmp r12, 1
+    jne .Lipc_reader
+    # PID1: write RAMFS, block on peer mailbox, then publish bytes to pipe.
+    mov eax, 9
+    lea rdi, [rip + .Lram_path]
+    mov esi, 11
+    mov edx, 1
+    int 0x80
+    test rax, rax
+    js .Lworker_fail
+    mov r15, rax
+    mov eax, 11
+    mov rdi, r15
+    lea rsi, [rip + .Lpayload]
+    mov edx, 8
+    int 0x80
+    cmp rax, 8
+    jne .Lworker_fail
+    mov eax, 12
+    mov rdi, r15
+    int 0x80
+    test rax, rax
+    jne .Lworker_fail
+    mov eax, 14
+    lea rdi, [rbx + 16]
+    mov esi, 8
+    lea rdx, [rbx + 24]
+    int 0x80
+    cmp rax, 8
+    jne .Lworker_fail
+    cmp qword ptr [rbx + 24], 2
+    jne .Lworker_fail
+    mov rax, [rip + .Lpayload]
+    cmp [rbx + 16], rax
+    jne .Lworker_fail
+    mov eax, 11
+    xor edi, edi
+    lea rsi, [rbx + 16]
+    mov edx, 8
+    int 0x80
+    cmp rax, 8
+    jne .Lworker_fail
+    mov eax, 12
+    xor edi, edi
+    int 0x80
+    test rax, rax
+    jne .Lworker_fail
+    jmp .Lipc_done
+.Lipc_reader:
+    # PID2: send a message, then read the inherited pipe (may block).
+    mov eax, 8
+    mov edi, 3
+    int 0x80
+    mov eax, 13
+    mov edi, 1
+    lea rsi, [rip + .Lpayload]
+    mov edx, 8
+    int 0x80
+    cmp rax, 8
+    jne .Lworker_fail
+    mov eax, 10
+    xor edi, edi
+    lea rsi, [rbx + 16]
+    mov edx, 8
+    int 0x80
+    cmp rax, 8
+    jne .Lworker_fail
+    mov rax, [rip + .Lpayload]
+    cmp [rbx + 16], rax
+    jne .Lworker_fail
+    # Last writer closed; subsequent empty read returns EOF.
+    mov eax, 10
+    xor edi, edi
+    lea rsi, [rbx + 16]
+    mov edx, 8
+    int 0x80
+    test rax, rax
+    jne .Lworker_fail
+    mov eax, 12
+    xor edi, edi
+    int 0x80
+    test rax, rax
+    jne .Lworker_fail
+    # Read the shared RAMFS inode using an independent descriptor.
+    mov eax, 9
+    lea rdi, [rip + .Lram_path]
+    mov esi, 11
+    xor edx, edx
+    int 0x80
+    test rax, rax
+    js .Lworker_fail
+    mov r15, rax
+    mov eax, 10
+    mov rdi, r15
+    lea rsi, [rbx + 32]
+    mov edx, 8
+    int 0x80
+    cmp rax, 8
+    jne .Lworker_fail
+    mov rax, [rip + .Lpayload]
+    cmp [rbx + 32], rax
+    jne .Lworker_fail
+    mov eax, 12
+    mov rdi, r15
+    int 0x80
+    test rax, rax
+    jne .Lworker_fail
+.Lipc_done:
     mov eax, 6
     int 0x80
     mov r13, rax
@@ -81,6 +189,10 @@ aether_worker_code:
     mov edi, 1
     int 0x80
     ud2
+ .Lram_path:
+    .ascii "/tmp/shared"
+.Lpayload:
+    .ascii "AETHER05"
 aether_worker_code_end:
     .balign 4096
 aether_worker_data:

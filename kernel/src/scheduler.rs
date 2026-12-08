@@ -406,6 +406,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
         check(id, frame as usize);
         if cpu::instructions::read_cr3() != (*core).tasks[id].root { fail(b"wrong process CR3"); }
         if vector != 128 {
+            crate::io::close_process(id);
             (*core).tasks[id].fault = vector as u8 + 1;
             (*core).tasks[id].exit_code = 128 + vector as u32;
             (*core).tasks[id].state = State::Exited;
@@ -426,9 +427,24 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
                     return schedule(frame, false);
                 } else { (*frame).rax = 0; }
             }
+            9..=14 => match crate::io::dispatch(id, number, args) {
+                crate::io::Action::Return(value) => (*frame).rax = value,
+                crate::io::Action::Block(key) => {
+                    // INT imm8 is precisely two bytes; preserve arguments and ID.
+                    let Some(retry) = (*frame).rip.checked_sub(2) else { fail(b"bad syscall RIP"); };
+                    if !vmm::user_access(retry, 2, false) ||
+                        ptr::read(retry as *const u8) != 0xcd ||
+                        ptr::read((retry+1) as *const u8) != 0x80 { fail(b"bad syscall restart"); }
+                    (*frame).rip = retry;
+                    (*core).tasks[id].wait_key = key;
+                    (*core).tasks[id].state = State::Blocked;
+                    return schedule(frame, false);
+                }
+            },
             _ => match crate::syscall::dispatch(number, args) {
                 crate::syscall::Outcome::Return(value) => (*frame).rax = value,
                 crate::syscall::Outcome::Exit(code) => {
+                    crate::io::close_process(id);
                     (*core).tasks[id].exit_code = code;
                     (*core).tasks[id].state = State::Exited;
                     return schedule(frame, false);
@@ -437,4 +453,21 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
         }
         frame
     }
+}
+
+
+/// Resolve only a live user PID; slots cannot be reused before reaping.
+pub(crate) fn slot_for_pid(pid: u64) -> Option<usize> {
+    if pid == 0 { return None; }
+    let core = CORE.0.get();
+    (1..MAX).find(|&id| unsafe {
+        (*core).tasks[id].pid == pid &&
+        !matches!((*core).tasks[id].state, State::Free | State::Exited)
+    })
+}
+pub(crate) fn user_pid(id: usize) -> u64 {
+    unsafe { (*CORE.0.get()).tasks[id].pid }
+}
+pub(crate) fn wake_all(key: usize) {
+    while wake_one(key) {}
 }

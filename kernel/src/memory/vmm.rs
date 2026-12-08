@@ -65,6 +65,30 @@ impl Mapper {
         Ok(pa)
     }
     pub(crate) fn map_page(&mut self, va: u64, pa: u64) -> Result<(), &'static str> {
+        self.map_kernel_leaf(va, pa, RW | NX)
+    }
+    /// Map supervisor-only uncached MMIO. Must precede process root cloning.
+    pub(crate) fn map_mmio(&mut self, va: u64, pa: u64) -> Result<(), &'static str> {
+        let lo: u32;
+        let hi: u32;
+        unsafe { asm!("rdmsr", in("ecx") 0x277u32, out("eax") lo, out("edx") hi,
+            options(nomem, nostack, preserves_flags)); }
+        let pat = u64::from(lo) | (u64::from(hi) << 32);
+        let index = (0..8).find(|&i| (pat >> (8*i)) & 0xff == 0).ok_or("no UC PAT entry")? as u64;
+        let cache = ((index & 1) << 3) | ((index & 2) << 3) | ((index & 4) << 5);
+        self.map_kernel_leaf(va, pa, RW | NX | cache)
+    }
+    pub(crate) fn physical(&self, va: u64) -> Option<u64> {
+        let mut table = self.root;
+        for shift in [39, 30, 21, 12] {
+            if !self.inside(table) { return None; }
+            let entry = unsafe { Self::read(table, slot(va, shift)) };
+            if entry & P == 0 || (shift != 12 && entry & HUGE != 0) { return None; }
+            table = entry & ADDR;
+        }
+        Some(table | (va & (PAGE-1)))
+    }
+    fn map_kernel_leaf(&mut self, va: u64, pa: u64, flags: u64) -> Result<(), &'static str> {
         if va < PAGE || va >= (1u64 << 47) || va & (PAGE - 1) != 0
             || pa == 0 || pa >= (1u64 << 52) || pa & (PAGE - 1) != 0 {
             return Err("invalid mapping");
@@ -84,7 +108,7 @@ impl Mapper {
         let i = slot(va, 12);
         if unsafe { Self::read(table, i) } & P != 0 { return Err("already mapped"); }
         unsafe {
-            Self::write(table, i, pa | P | RW | NX);
+            Self::write(table, i, pa | P | flags);
             asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
         }
         Ok(())

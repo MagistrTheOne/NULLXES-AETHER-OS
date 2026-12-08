@@ -1,6 +1,6 @@
-//! ÆTHER syscall ABI v1, INT 0x80, single synchronous bootstrap user context.
+//! ÆTHER syscall ABI v1, INT 0x80, base calls shared by bootstrap and runtime.
 //! RAX = number/result; RDI, RSI, RDX, R10, R8, R9 = arguments.
-//! Negative results are errno. No blocking calls until user scheduling exists.
+//! Negative results are errno. Scheduled calls 5..14 are routed by scheduler.
 use crate::{debug, user, memory::vmm};
 pub(crate) const ABI_VERSION: u64 = 1;
 const ENOSYS: i64 = -38;

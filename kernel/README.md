@@ -234,3 +234,32 @@ Each AddressSpace owns four arena pages (PML4, PDPT, PD, PT) and up to 512 PMM l
 Runtime IDT replaces bootstrap traps after 04.5 validation. PCB tracks PID, CR3, supervisor stack (64 KiB per task), exit code and fault vector; task switches update TSS RSP0 and reload CR3. Scheduled syscall IDs 5 getpid, 6 ticks, 7 yield, 8 sleep(ticks) extend ABI v1. Supported user exception vectors terminate the affected process; kernel and catastrophic faults remain fatal. CR0.TS traps FPU/SIMD use pending extended-state support. Idle retains mapper and reaps inactive address spaces. ELF loader accepts static little-endian x86_64 ET_EXEC, page-aligned PT_LOAD, bounded program headers, RX/R/RW-NX, BSS zeroing, executable file-backed entry, four-page stack plus guard, allocation rollback. Embedded boot bundle provides two worker instances and a faulting application. Device registry binds PIT8254 and optional polled COM1 16550; PIC stubs, masks, EOI and spurious IRQ7/15 handling. No VFS, dynamic linker, TLS, PIE, arbitrary ELF alignment, FPU/SIMD context, general process creation API for users, APIC, PCI, DMA, SMP or driver unload. Local compile and boot pending.
 
 Expected runtime markers: AETHER DEVICE DRIVER FRAMEWORK ONLINE; AETHER ELF64 APPLICATION LOADER ONLINE; AETHER USER PROCESS SCHEDULER ONLINE; AETHER USER EXCEPTION ISOLATED PASS; two AETHER USER ELF WORKER EXIT PASS; AETHER ELF BSS AND PRIVATE DATA PASS; AETHER USER PREEMPTION SYSCALL SLEEP PASS; AETHER USER PROCESS REAP PASS; AETHER USER PROCESS SCHEDULING PASS.
+
+## STAGE 05.1 / 05.2 / 05.3: VFS, IPC, PCI and AHCI storage
+
+BSP-only VFS: four fixed mounts (/, /bin, /tmp, /ipc), 16 inodes, eight descriptors per task, immutable ROM images, RAMFS files up to 4096 bytes, create/truncate/open/read/write/close, independent descriptor offsets and automatic close on process exit. Flat file names within each mount, no directories beyond mount roots, no unlink, permissions, persistent filesystem or disk filesystem driver. Boot ELF images are registered as ROM inodes and loaded by path through the existing ELF64 parser; no external VFS exec syscall yet.
+
+IPC: per-PID mailbox (four messages, 128 bytes each, sender PID), one named pipe /ipc/stream (512-byte ring), blocking send/recv/read/write, wake on data/space/close, EOF and broken pipe errors, descriptor/mailbox cleanup on exit. Syscalls preserve arguments and retry their two-byte INT 0x80 instruction after wake, checking the instruction and user mappings before any copy. BSP/IF=0 prevents lost wake between checking and parking. No queue permissions, named mailbox lifecycle, timeout/cancellation, anonymous pipe creation or deadlock detection. The boot workers use inherited pipe FD 0, exchange a message, write/read RAMFS and close descriptors before continuing the previous preemption workload.
+
+Scheduled user ABI additions (negative errno on failure):
+- 9 OPEN(path_ptr, path_len, flags): low 2 bits access 0 read / 1 write / 2 read-write, bit 2 create (RAMFS only), bit 3 truncate.
+- 10 READ(fd, dst, len), 11 WRITE(fd, src, len), 12 CLOSE(fd): max 256 bytes per read/write.
+- 13 SEND(pid, src, len): 1..128 bytes; blocks if mailbox full except self-send.
+- 14 RECV(dst, capacity, optional_sender_pid_ptr): capacity 1..128 bytes, blocks if empty, returns message length, optional 8-byte sender PID; undersized buffer leaves message queued.
+
+PCI configuration mechanism #1 scans 256 buses, 32 devices, multifunction headers; logs vendor/device/class and assigned I/O / 32-bit / 64-bit memory BARs without destructive sizing. AHCI driver binds class 01:06:01, enables PCI memory/bus master, maps BAR5 uncached before user roots are cloned, requests BIOS ownership if supported, selects an active SATA ATA port, stops firmware engine, installs a reserved aligned DMA32 page (command list, received FIS, command table, one-sector buffer). Polls bounded ATA IDENTIFY and READ DMA EXT with capacity checks and no write commands. Kernel block API reads one 512-byte logical sector. Timeout/error disables further commands; DMA storage is never freed. No AHCI write, hotplug, NCQ, multiport, IOMMU, PCI resource allocation, PCI BAR size probing, partition/filesystem mounting, APIC/MSI or SMP. The driver is optional at boot, and a missing disk or failed read does not constitute a storage PASS.
+
+New runtime markers:
+AETHER VFS RAMFS MOUNTS ONLINE
+AETHER IPC MAILBOX PIPE ONLINE
+AETHER PCI ENUMERATION PASS
+AETHER AHCI ATA IDENTIFY PASS
+AETHER AHCI BLOCK READ PASS
+AETHER ELF VFS EXEC PASS
+AETHER VFS RAMFS FILE IO PASS
+AETHER IPC MESSAGE BLOCK WAKE PASS
+AETHER IPC PIPE TRANSFER EOF PASS
+AETHER IPC PIPE BLOCK WAKE PASS (only if pipe blocked during the boot exchange)
+AETHER PROCESS FD IPC CLEANUP PASS
+
+Prior scheduler/ELF/driver markers must still pass. Local compilation and QEMU pending.

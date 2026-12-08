@@ -31,17 +31,18 @@ pub(crate) fn initialize(mapper: Mapper) {
     assert!(m.mapper.is_none());
     m.mapper = Some(mapper);
 }
-fn spawn(m: &mut Manager, bytes: &[u8], kind: u8) -> Result<u64, &'static str> {
+fn spawn(m: &mut Manager, path: &[u8], kind: u8) -> Result<u64, &'static str> {
     let pid = m.next_pid;
     m.next_pid = pid.checked_add(1).ok_or("PID exhausted")?;
     let mapper = m.mapper.as_mut().ok_or("process mapper offline")?;
-    let app = elf::load(mapper, bytes)?;
+    let app = elf::load(mapper, crate::io::rom_image(path).ok_or("ELF path not found")?)?;
     let id = match scheduler::spawn_user(pid, app.space.root(), app.entry, app.stack) {
         Ok(id) => id,
         Err(e) => { mapper.destroy_space(app.space)?; return Err(e); }
     };
     assert!(m.slots[id].is_none());
     m.slots[id] = Some(Owned { space: app.space, pid, kind });
+    if kind == 1 { crate::io::attach_boot_pipe(id, pid == 1)?; }
     Ok(pid)
 }
 pub(crate) fn launch_boot_apps() -> Result<(), &'static str> {
@@ -51,9 +52,11 @@ pub(crate) fn launch_boot_apps() -> Result<(), &'static str> {
     m.baseline_tables = m.mapper.as_ref().ok_or("mapper absent")?.arena_used();
     let worker = image(ptr::addr_of!(aether_worker_start), ptr::addr_of!(aether_worker_end));
     let fault = image(ptr::addr_of!(aether_fault_start), ptr::addr_of!(aether_fault_end));
-    spawn(m, worker, 1)?;
-    spawn(m, worker, 1)?;
-    spawn(m, fault, 2)?;
+    crate::io::install_boot_images(worker, fault)?;
+    spawn(m, b"/bin/worker", 1)?;
+    spawn(m, b"/bin/worker", 1)?;
+    spawn(m, b"/bin/fault", 2)?;
+    debug::write(b"AETHER ELF VFS EXEC PASS\n");
     m.started = true;
     debug::write(b"AETHER ELF64 APPLICATION LOADER ONLINE\n");
     debug::write(b"AETHER USER PROCESS SCHEDULER ONLINE\n");
@@ -86,6 +89,7 @@ pub(crate) fn poll() -> Result<(), &'static str> {
             m.mapper.as_ref().ok_or("mapper absent")?.arena_used() != m.baseline_tables {
             return Err("process resource leak");
         }
+        crate::io::finish_boot_exchange()?;
         debug::write(b"AETHER ELF BSS AND PRIVATE DATA PASS\n");
         debug::write(b"AETHER USER PREEMPTION SYSCALL SLEEP PASS\n");
         debug::write(b"AETHER USER PROCESS REAP PASS\n");

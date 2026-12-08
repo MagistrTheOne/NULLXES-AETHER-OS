@@ -138,3 +138,15 @@ pub(crate) fn initialize() -> Result<(), &'static str> {
     debug::write(b"AETHER DEVICE DRIVER FRAMEWORK ONLINE\n");
     Ok(())
 }
+
+#[inline] pub(crate) fn outl(port: u16, value: u32) {
+    unsafe { asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags)); }
+}
+#[inline] pub(crate) fn inl(port: u16) -> u32 {
+    let value: u32;
+    unsafe { asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags)); }
+    value
+}
+#[inline] pub(crate) fn outw(port: u16, value: u16) {
+    unsafe { asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags)); }
+}
