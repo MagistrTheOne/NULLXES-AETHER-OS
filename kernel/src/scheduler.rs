@@ -331,6 +331,7 @@ fn idle() {
             }
             if sync_verified { process::poll().unwrap_or_else(|e| fail(e.as_bytes())); }
         }
+        crate::work::poll();
         crate::compositor::poll();
         crate::net::poll();
         unsafe { cpu::instructions::hlt() };
@@ -423,7 +424,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
         if vector != 128 {
             crate::security::fault(id, vector);
             crate::security::revoke(id);
-            crate::gui::release(id);crate::net::release(id);
+            crate::gui::release(id);crate::net::release(id);crate::work::release(id);
             crate::io::close_process(id);
             (*core).tasks[id].fault = vector as u8 + 1;
             (*core).tasks[id].exit_code = 128 + vector as u32;
@@ -452,6 +453,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
             15 => (*frame).rax = crate::xstate::features(),
             26|27 => (*frame).rax = process::memory_call(id,number,args),
             28..=31 => (*frame).rax = crate::net::socket_call(id,number,args),
+            32..=35 => (*frame).rax = crate::work::dispatch(id,number,args),
             9..=14 | 16..=25 => match if (20..=24).contains(&number) {crate::gui::dispatch(id,number,args)} else {crate::io::dispatch(id,number,args)} {
                 crate::io::Action::Return(value) => (*frame).rax = value,
                 crate::io::Action::Block(key) => {
@@ -460,7 +462,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
                     let mut opcode=[0u8;2];
                     if !crate::usercopy::read(retry,&mut opcode)||opcode!=[0xcd,0x80]{
                         crate::security::fault(id,13);
-                        crate::security::revoke(id);crate::gui::release(id);crate::net::release(id);crate::io::close_process(id);
+                        crate::security::revoke(id);crate::gui::release(id);crate::net::release(id);crate::work::release(id);crate::io::close_process(id);
                         (*core).tasks[id].fault=14;(*core).tasks[id].exit_code=141;
                         (*core).tasks[id].state=State::Exited;return schedule(frame,false);
                     }
@@ -474,7 +476,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
                 crate::syscall::Outcome::Return(value) => (*frame).rax = value,
                 crate::syscall::Outcome::Exit(code) => {
                     crate::security::revoke(id);
-                    crate::gui::release(id);crate::net::release(id);
+                    crate::gui::release(id);crate::net::release(id);crate::work::release(id);
                     crate::io::close_process(id);
                     (*core).tasks[id].exit_code = code;
                     (*core).tasks[id].state = State::Exited;
@@ -519,7 +521,7 @@ pub(crate) fn terminate_user(id:usize)->Result<(),&'static str>{
     unsafe{
         if id==0||id>=MAX||(*core).current!=IDLE||(*core).tasks[id].pid==0||
             matches!((*core).tasks[id].state,State::Free|State::Exited){return Err("process not terminable");}
-        crate::security::revoke(id);crate::gui::release(id);crate::net::release(id);crate::io::close_process(id);
+        crate::security::revoke(id);crate::gui::release(id);crate::net::release(id);crate::work::release(id);crate::io::close_process(id);
         (*core).tasks[id].exit_code=143;(*core).tasks[id].fault=0;(*core).tasks[id].wait_key=0;
         (*core).tasks[id].state=State::Exited;
     }Ok(())
