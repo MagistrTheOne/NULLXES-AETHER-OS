@@ -194,9 +194,17 @@ fn execute(s:&mut Scene){
     }
     else if c==b"gpufeatures"{
         match crate::gpu::shell_features(){
-            Ok((render,compute))=>{
-                say(s,if render{b"BGRA render target: supported"}else{b"BGRA render target: unsupported"});
-                say(s,if compute{b"Compute + SSBO + barrier: supported"}else{b"Compute requirements: unsupported"});
+            Ok(c)=>{
+                say(s,b"Host renderer:");
+                for chunk in c.renderer().chunks(30){say(s,chunk);}
+                let mut l=Line::EMPTY;let _=write!(l,"Capset {} v{} / {} B",c.id,c.version,c.bytes);push(s,l);
+                let mut l=Line::EMPTY;let _=write!(l,"GLSL {} flags {:08x}",c.glsl,c.flags);push(s,l);
+                let mut l=Line::EMPTY;let _=write!(l,"SSBO {} / invocations {}",c.ssbo,c.invocations);push(s,l);
+                let mut l=Line::EMPTY;let _=write!(l,"Grid {} {} {}",c.grid[0],c.grid[1],c.grid[2]);push(s,l);
+                let mut l=Line::EMPTY;let _=write!(l,"Block {} {} {}",c.block[0],c.block[1],c.block[2]);push(s,l);
+                say(s,if c.full_compute_fields{b"VirGL2 compute fields present"}else{b"VirGL2 compute fields absent"});
+                say(s,if c.render{b"BGRA render target: supported"}else{b"BGRA render target: unsupported"});
+                say(s,if c.compute{b"Compute + SSBO + barrier: supported"}else{b"Compute requirements: unsupported"});
             }
             Err(e)=>{let mut l=Line::EMPTY;let _=write!(l,"GPU feature errno {}",e);push(s,l);}
         }
