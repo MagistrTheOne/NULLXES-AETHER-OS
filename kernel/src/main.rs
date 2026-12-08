@@ -9,6 +9,7 @@ mod interrupts;
 mod memory;
 mod panic;
 mod runtime;
+mod scheduler;
 mod timer;
 
 use boot::protocol::AetherBootInfo;
@@ -77,6 +78,10 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
     unsafe {
         timer::initialize();
         cpu::instructions::sti();
-        loop { cpu::instructions::hlt(); }
+        let mut scheduler = scheduler::Scheduler::new();
+        loop {
+            cpu::instructions::hlt();
+            scheduler.dispatch();
+        }
     }
 }

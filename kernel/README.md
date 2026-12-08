@@ -184,3 +184,21 @@ AETHER PIT 100 TICKS PASS
 
 Only tested by the user's subsequent local build/QEMU run. This does not
 implement APIC, SMP, scheduler, user processes, or device drivers.
+
+
+## STAGE 03.9: cooperative task dispatcher
+
+Two nonblocking BSP kernel callbacks (heartbeat, housekeeping) run after
+each newly observed PIT tick. The dispatcher coalesces missed ticks, performs
+no heap allocations, and never runs inside the IRQ0 handler. This is a
+cooperative **task dispatcher**, not stackful context switching, user-space
+processes, preemptive scheduling, or SMP.
+
+Expected additional markers:
+AETHER COOPERATIVE SCHEDULER ONLINE
+AETHER TASK HEARTBEAT FIRST RUN
+AETHER TASK HOUSEKEEPING FIRST RUN
+AETHER TASK HEARTBEAT 100 RUNS PASS
+AETHER TASK HOUSEKEEPING 100 RUNS PASS
+
+Build and QEMU runtime verification must be performed locally.

@@ -5,6 +5,8 @@ use crate::debug;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn ticks() -> u64 { TICKS.load(Ordering::Relaxed) }
+
 #[inline]
 unsafe fn outb(port: u16, value: u8) {
     unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags)) }
