@@ -20,11 +20,14 @@ pub(crate) struct Pages {
 
 impl Pages {
     pub(crate) fn allocate(count: usize, kind: MemoryType) -> uefi::Result<Self> {
+        Self::allocate_with(count,kind,AllocateType::AnyPages)
+    }
+    pub(crate) fn allocate_with(count:usize,kind:MemoryType,policy:AllocateType)->uefi::Result<Self>{
         let bytes = count.checked_mul(PAGE_BYTES).ok_or(Status::BAD_BUFFER_SIZE)?;
         if bytes == 0 || bytes > isize::MAX as usize {
             return Err(Status::BAD_BUFFER_SIZE.into());
         }
-        let base = boot::allocate_pages(AllocateType::AnyPages, kind, count)?;
+        let base = boot::allocate_pages(policy, kind, count)?;
         let allocation = Self { base, count, bytes };
         if allocation.address() % PAGE != 0
             || allocation.address().checked_add(bytes as u64).is_none()
