@@ -1,6 +1,7 @@
 //! VirtIO 1.x GPU, modern PCI transport, kernel-owned 2D resource.
 //! One fixed, permanently reserved DMA backing store and synchronous controlq.
-//! No user DMA, 3D feature negotiation, IOMMU, or native physical GPU support.
+//! Optional VIRGL capability/context transport. No raw user submissions,
+//! shader execution, IOMMU, or native physical GPU support.
 use core::{cell::UnsafeCell,ptr,sync::atomic::{fence,Ordering}};
 use crate::{debug,graphics::Rect,memory::vmm::Mapper,pci::{self,Bar,Device},scheduler::IrqGuard};
 
@@ -14,7 +15,13 @@ const AVAIL:usize=128;
 const USED:usize=256;
 const REQ:usize=512;
 const RESP:usize=1024;
-const RESP_CAP:usize=408;
+const RESP_CAP:usize=PAGE-RESP;
+const DISPLAY_BYTES:usize=408;
+const CAPSET_LIMIT:usize=16;
+const VIRGL:u32=1;
+const CONTEXT_INIT:u32=1<<4;
+const OK_CAPSET_INFO:u32=0x1102;
+const OK_CAPSET:u32=0x1103;
 const LIMIT:usize=2_000_000;
 const COMMON_WINDOW:u64=0x5200_0000;
 const NOTIFY_WINDOW:u64=0x5201_0000;
@@ -109,7 +116,13 @@ fn dma_span(mapper:&Mapper,p:*const u8,len:usize)->Result<u64,&'static str>{
 #[derive(Clone,Copy)]
 struct Resource{pid:u64,width:u32,height:u32,handle:u64}
 impl Resource{const EMPTY:Self=Self{pid:0,width:0,height:0,handle:0};}
-struct Gpu{common:u64,notify:u64,dma:u64,stage_pa:u64,offered:u32,capsets:u32,avail:u16,used:u16,fence_id:u64,width:usize,height:usize,scanout:u32,online:bool,first:bool,next:u64,resources:[Resource;crate::scheduler::MAX]}
+#[derive(Clone,Copy)]
+struct Capset{id:u32,version:u32,size:u32}
+impl Capset{const EMPTY:Self=Self{id:0,version:0,size:0};}
+#[derive(Clone,Copy)]
+struct Context{pid:u64,handle:u64}
+impl Context{const EMPTY:Self=Self{pid:0,handle:0};}
+struct Gpu{common:u64,notify:u64,dma:u64,stage_pa:u64,offered:u32,negotiated:u32,capsets:u32,known:usize,sets:[Capset;CAPSET_LIMIT],contexts:[Context;crate::scheduler::MAX],avail:u16,used:u16,fence_id:u64,width:usize,height:usize,scanout:u32,online:bool,first:bool,next:u64,resources:[Resource;crate::scheduler::MAX]}
 impl Gpu{
     fn quarantine(&mut self){
         self.online=false;
@@ -117,11 +130,15 @@ impl Gpu{
         // Hardware may still own buffers. Never release or reuse either DMA span.
     }
     fn command(&mut self,kind:u32,body:&[u8],expected:u32)->Result<(),&'static str>{
-        if !self.online||body.len()>RESP-REQ-24{return Err("GPU command bounds/offline");}
+        let minimum=match expected{OK_DISPLAY=>DISPLAY_BYTES,OK_CAPSET_INFO=>40,_=>24};
+        self.exchange(kind,0,body,expected,minimum).map(|_|())
+    }
+    fn exchange(&mut self,kind:u32,ctx:u32,body:&[u8],expected:u32,minimum:usize)->Result<usize,&'static str>{
+        if !self.online||body.len()>RESP-REQ-24||!(24..=RESP_CAP).contains(&minimum){return Err("GPU command bounds/offline");}
         let p=ctrl();self.fence_id=self.fence_id.checked_add(1).ok_or("fence exhausted")?;
         for i in REQ..REQ+24+body.len(){write8(p,i,0);}
         for i in RESP..RESP+RESP_CAP{write8(p,i,0);}
-        write32(p,REQ,kind);write32(p,REQ+4,FENCE);write64(p,REQ+8,self.fence_id);
+        write32(p,REQ,kind);write32(p,REQ+4,FENCE);write64(p,REQ+8,self.fence_id);write32(p,REQ+16,ctx);
         for (i,&b) in body.iter().enumerate(){write8(p,REQ+24+i,b);}
         // descriptor 0: device reads command; descriptor 1: device writes reply.
         write64(p,0,self.dma+REQ as u64);write32(p,8,(24+body.len())as u32);
@@ -138,12 +155,11 @@ impl Gpu{
         let elem=USED+4+8*(self.used as usize%QUEUE);
         self.used=self.used.wrapping_add(1);
         let n=read32(p,elem+4)as usize;
-        let minimum=if expected==OK_DISPLAY{RESP_CAP}else{24};
         if read16(p,USED+2)!=self.used||read32(p,elem)!=0||n<minimum||n>RESP_CAP||
             read32(p,RESP)!=expected||read32(p,RESP+4)&FENCE==0||read64(p,RESP+8)!=self.fence_id{
             self.quarantine();return Err("GPU invalid response/fence");
         }
-        Ok(())
+        Ok(n)
     }
     fn rectangle(&self)->[u8;16]{
         let mut b=[0;16];put32(&mut b,8,self.width as u32);put32(&mut b,12,self.height as u32);b
@@ -205,8 +221,12 @@ fn attach(mapper:&mut Mapper,dev:Device)->Result<Gpu,&'static str>{
     }else{u32::MAX};
     write32(p,0,1); // high device features
     if read32(p,4)&VERSION_1==0{write8(p,20,FAILED);return Err("modern virtio required");}
-    // Accept ONLY VIRTIO_F_VERSION_1. No indirect, event index, packed ring or 3D.
-    write32(p,8,0);write32(p,12,0);
+    // Only the context transport subset; do not negotiate blobs, Venus,
+    // ring-index fences or arbitrary command submission.
+    let negotiated=if offered&VIRGL!=0&&(1..=CAPSET_LIMIT as u32).contains(&capsets){
+        offered&(VIRGL|CONTEXT_INIT)
+    }else{0};
+    write32(p,8,0);write32(p,12,negotiated);
     write32(p,8,1);write32(p,12,VERSION_1);
     write8(p,20,ACK|DRIVER|FEATURES_OK);
     if mmio8(c,20)&FEATURES_OK==0{return Err("virtio feature negotiation");}
@@ -229,8 +249,11 @@ fn attach(mapper:&mut Mapper,dev:Device)->Result<Gpu,&'static str>{
     }
     fence(Ordering::SeqCst);write16(p,28,1);
     write8(p,20,ACK|DRIVER|FEATURES_OK|DRIVER_OK);
-    let mut gpu=Gpu{common:c,notify:doorbell,dma,stage_pa,offered,capsets,avail:0,used:0,fence_id:0,width:0,height:0,scanout:0,online:true,first:true,next:1,resources:[Resource::EMPTY;crate::scheduler::MAX]};
+    let mut gpu=Gpu{common:c,notify:doorbell,dma,stage_pa,offered,negotiated,capsets,known:0,sets:[Capset::EMPTY;CAPSET_LIMIT],contexts:[Context::EMPTY;crate::scheduler::MAX],avail:0,used:0,fence_id:0,width:0,height:0,scanout:0,online:true,first:true,next:1,resources:[Resource::EMPTY;crate::scheduler::MAX]};
     if let Err(e)=gpu.prepare(pixels){gpu.quarantine();return Err(e);}
+    if gpu.negotiated&VIRGL!=0{
+        if let Err(e)=gpu.enumerate_capsets(){gpu.quarantine();return Err(e);}
+    }
     Ok(gpu)
 }
 pub(crate) fn initialize(mapper:&mut Mapper){
@@ -238,10 +261,13 @@ pub(crate) fn initialize(mapper:&mut Mapper){
     let Some(dev)=pci::find(0x1af4,0x1050)else{debug::write(b"AETHER VIRTIO GPU OPTIONAL DEVICE ABSENT\n");return;};
     match attach(mapper,dev){
         Ok(gpu)=>{
+            let accelerated=gpu.negotiated&VIRGL!=0;
             unsafe{*GPU.0.get()=Some(gpu);}
             debug::write(b"AETHER VIRTIO GPU 2D DRIVER ONLINE\n");
             debug::write(b"AETHER GPU OFFSCREEN RESOURCE SERVICE ONLINE\n");
-            debug::write(b"AETHER GPU COMPUTE BACKEND UNAVAILABLE 2D ONLY\n");
+            if accelerated{debug::write(b"AETHER GPU VIRGL CONTEXT TRANSPORT ONLINE\n");}
+            else{debug::write(b"AETHER GPU COMPUTE BACKEND UNAVAILABLE 2D ONLY\n");}
+            debug::write(b"AETHER GPU SHADER EXECUTION NOT IMPLEMENTED\n");
         }
         Err(e)=>{debug::write(b"AETHER VIRTIO GPU UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");}
     }
@@ -320,11 +346,11 @@ impl Gpu{
         debug::write(b"AETHER GPU OFFSCREEN RESOURCE RELEASED\n");Ok(0)
     }
 }
-/// 2D capability reporting only. No shader/compute feature is negotiated.
-pub(crate) fn status()->(bool,u32,u32,usize){
+/// Capability and resource status, independent of actual shader execution.
+pub(crate) fn status()->(bool,u32,u32,usize,u32,usize,usize){
     let _g=IrqGuard::new();
-    let Some(g)=(unsafe{&*GPU.0.get()}).as_ref()else{return (false,0,u32::MAX,0);};
-    (g.online,g.offered,g.capsets,g.resources.iter().filter(|r|r.handle!=0).count())
+    let Some(g)=(unsafe{&*GPU.0.get()}).as_ref()else{return (false,0,u32::MAX,0,0,0,0);};
+    (g.online,g.offered,g.capsets,g.resources.iter().filter(|r|r.handle!=0).count(),g.negotiated,g.known,g.contexts.iter().filter(|c|c.handle!=0).count())
 }
 pub(crate) fn dispatch(slot:usize,op:u64,a:[u64;6])->u64{
     let _g=IrqGuard::new();
@@ -339,7 +365,7 @@ pub(crate) fn dispatch(slot:usize,op:u64,a:[u64;6])->u64{
                 // Version, online, offered features, negotiated features,
                 // capset count (unknown = MAX), compute backend, max width/height.
                 let mut wire=[0u8;32];
-                for (i,v) in [1,1,g.offered,0,g.capsets,0,128,128].into_iter().enumerate(){put32(&mut wire,i*4,v);}
+                for (i,v) in [1,1,g.offered,g.negotiated,g.capsets,0,128,128].into_iter().enumerate(){put32(&mut wire,i*4,v);}
                 if !crate::usercopy::write(a[0],&wire){return Err(-14);}Ok(32)
             }
             43=>g.resource_create(slot,pid,a[0],a[1]),
@@ -347,6 +373,14 @@ pub(crate) fn dispatch(slot:usize,op:u64,a:[u64;6])->u64{
                 let r=g.resources[slot];
                 if r.handle==0||r.handle!=a[0]||r.pid!=pid{return Err(-9);}
                 if op==44{g.resource_upload(slot,a[1],a[2])}else{g.resource_close(slot)}
+            }
+            46=>g.capset_info(a[0],a[1],a[2]),
+            47=>g.capset_data(a[0],a[1],a[2],a[3]),
+            48=>g.context_create(slot,pid,a[0]),
+            49=>{
+                let c=g.contexts[slot];
+                if c.handle==0||c.handle!=a[0]||c.pid!=pid{return Err(-9);}
+                g.context_close(slot)
             }
             _=>Err(-38),
         }
@@ -358,7 +392,93 @@ pub(crate) fn dispatch(slot:usize,op:u64,a:[u64;6])->u64{
 pub(crate) fn release(slot:usize,pid:u64){
     let _g=IrqGuard::new();
     let Some(g)=(unsafe{&mut*GPU.0.get()}).as_mut()else{return;};
+    if g.online&&g.contexts[slot].handle!=0&&g.contexts[slot].pid==pid{let _=g.context_close(slot);}
     if g.online&&g.resources[slot].handle!=0&&g.resources[slot].pid==pid{
         let _=g.resource_close(slot);
     }
+}
+
+
+impl Gpu{
+    fn enumerate_capsets(&mut self)->Result<(),&'static str>{
+        if self.capsets==0||self.capsets>CAPSET_LIMIT as u32{return Err("GPU capset count");}
+        for index in 0..self.capsets{
+            let mut b=[0;8];put32(&mut b,0,index);
+            self.command(0x0108,&b,OK_CAPSET_INFO)?;
+            let p=ctrl();
+            let cap=Capset{id:read32(p,RESP+24),version:read32(p,RESP+28),size:read32(p,RESP+32)};
+            if cap.id==0||cap.size==0||self.sets[..self.known].iter().any(|v|v.id==cap.id){
+                return Err("GPU invalid capset metadata");
+            }
+            self.sets[self.known]=cap;self.known+=1;
+        }
+        debug::write(b"AETHER GPU CAPSET ENUMERATION PASS\n");
+        Ok(())
+    }
+    fn capset_info(&self,index:u64,out:u64,capacity:u64)->Result<u64,i64>{
+        if index>=self.known as u64{return Err(-2);}
+        if capacity<12{return Err(-90);}
+        let c=self.sets[index as usize];
+        let mut wire=[0;12];put32(&mut wire,0,c.id);put32(&mut wire,4,c.version);put32(&mut wire,8,c.size);
+        if !crate::usercopy::write(out,&wire){return Err(-14);}Ok(12)
+    }
+    fn capset_data(&mut self,id:u64,version:u64,out:u64,capacity:u64)->Result<u64,i64>{
+        let cap=self.sets[..self.known].iter().copied().find(|c|u64::from(c.id)==id).ok_or(-2i64)?;
+        if version>u64::from(cap.version){return Err(-22);}
+        // This transport deliberately limits the blob to the reserved DMA page.
+        if cap.size as usize>RESP_CAP-24||capacity<u64::from(cap.size){return Err(-90);}
+        if !crate::memory::vmm::user_access(out,u64::from(cap.size),true){return Err(-14);}
+        let mut b=[0;8];put32(&mut b,0,cap.id);put32(&mut b,4,version as u32);
+        let n=self.exchange(0x0109,0,&b,OK_CAPSET,25).map_err(|_|-5i64)?-24;
+        if n>cap.size as usize{self.quarantine();return Err(-5);}
+        let mut data=[0u8;RESP_CAP-24];
+        for (i,v) in data[..n].iter_mut().enumerate(){*v=unsafe{ptr::read_volatile(ctrl().add(RESP+24+i))};}
+        if !crate::usercopy::write(out,&data[..n]){return Err(-14);}
+        debug::write(b"AETHER GPU CAPSET DATA RECEIVED\n");Ok(n as u64)
+    }
+    fn context_create(&mut self,slot:usize,pid:u64,capset:u64)->Result<u64,i64>{
+        if self.negotiated&VIRGL==0{return Err(-95);}
+        if self.contexts[slot].handle!=0{return Err(-16);}
+        if self.next>=i64::MAX as u64{return Err(-75);}
+        // Only VirGL family. Venus needs blob and Vulkan protocol support.
+        let supported=|id:u64|self.sets[..self.known].iter().any(|c|u64::from(c.id)==id);
+        if capset==0{
+            if !supported(1)&&!supported(2){return Err(-95);}
+            // Avoid an ambiguous device-selected default on mixed backends.
+            if self.sets[..self.known].iter().any(|c|c.id!=1&&c.id!=2){return Err(-95);}
+        }else if !matches!(capset,1|2)||self.negotiated&CONTEXT_INIT==0||!supported(capset){return Err(-95);}
+        let mut b=[0u8;72];let name=b"AETHER-VIRGL";
+        put32(&mut b,0,name.len()as u32);put32(&mut b,4,capset as u32);
+        b[8..8+name.len()].copy_from_slice(name);
+        self.exchange(0x0200,1+slot as u32,&b,OK_NODATA,24).map_err(|_|-5i64)?;
+        let handle=self.next;self.next+=1;
+        self.contexts[slot]=Context{pid,handle};
+        debug::write(b"AETHER GPU VIRGL CONTEXT CREATED\n");Ok(handle)
+    }
+    fn context_close(&mut self,slot:usize)->Result<u64,i64>{
+        self.exchange(0x0201,1+slot as u32,&[],OK_NODATA,24).map_err(|_|-5i64)?;
+        self.contexts[slot]=Context::EMPTY;
+        debug::write(b"AETHER GPU VIRGL CONTEXT DESTROYED\n");Ok(0)
+    }
+}
+/// Trusted terminal owns a separate context slot (0). No shader submission.
+pub(crate) fn shell_context(open:bool)->Result<u64,i64>{
+    let _g=IrqGuard::new();
+    let Some(g)=(unsafe{&mut*GPU.0.get()}).as_mut()else{return Err(-19);};
+    if !g.online{return Err(-19);}
+    if open{
+        let capset=if g.negotiated&CONTEXT_INIT!=0{
+            if g.sets[..g.known].iter().any(|v|v.id==2){2}else{1}
+        }else{0};
+        g.context_create(0,0,capset)
+    }else{
+        if g.contexts[0].handle==0{return Err(-9);}
+        g.context_close(0)
+    }
+}
+pub(crate) fn shell_capset(index:usize)->Option<(u32,u32,u32)>{
+    let _g=IrqGuard::new();
+    let g=(unsafe{&*GPU.0.get()}).as_ref()?;
+    if !g.online||index>=g.known{return None;}
+    let c=g.sets[index];Some((c.id,c.version,c.size))
 }
