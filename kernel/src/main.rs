@@ -9,6 +9,7 @@ mod interrupts;
 mod memory;
 mod panic;
 mod runtime;
+mod timer;
 
 use boot::protocol::AetherBootInfo;
 
@@ -72,6 +73,10 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
         debug::write(b"\n");
         unsafe { cpu::halt_forever() }
     }
-    // Maskable interrupts intentionally remain disabled.
-    unsafe { cpu::halt_forever() }
+    // SAFETY: BSP CPL0, IDT IRQ0 installed, PIC masked except PIT IRQ0.
+    unsafe {
+        timer::initialize();
+        cpu::instructions::sti();
+        loop { cpu::instructions::hlt(); }
+    }
 }

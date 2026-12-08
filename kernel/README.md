@@ -166,3 +166,21 @@ AETHER RUNTIME VALIDATION PASS
 
 This code has not been compiled or executed by the assistant; build and boot
 manually as before.
+
+
+## STAGE 03.8: legacy PIC/PIT bootstrap timer
+
+After runtime validation, the kernel remaps both 8259 PICs (IRQ0 at IDT
+vector 0x20), masks all IRQs except IRQ0, programs PIT channel 0 to
+approximately 100 Hz, enables IF, and idles with HLT. IRQ0 saves/restores
+all GPRs, invokes the Rust tick counter, acknowledges the master PIC, and
+returns using IRETQ. Debugcon reports the first and 100th tick.
+
+Expected additional debugcon lines:
+AETHER PIC REMAPPED
+AETHER PIT 100HZ ARMED
+AETHER IRQ0 FIRST TICK
+AETHER PIT 100 TICKS PASS
+
+Only tested by the user's subsequent local build/QEMU run. This does not
+implement APIC, SMP, scheduler, user processes, or device drivers.

@@ -27,6 +27,7 @@ static IDT: Idt = Idt(UnsafeCell::new([Gate::EMPTY; 256]));
 unsafe extern "C" {
     fn aether_kernel_exception();
     fn aether_kernel_double_fault();
+    fn aether_pit_irq0();
 }
 /// # Safety
 /// CPL0 with valid loader GDT, TSS and IST1/IST2; BSP, IF=0.
@@ -37,8 +38,9 @@ pub(crate) unsafe fn initialize() {
     let double = aether_kernel_double_fault as *const () as u64;
     let gates = unsafe { &mut *IDT.0.get() };
     for (i, gate) in gates.iter_mut().enumerate() {
-        *gate = Gate::new(if i == 8 { double } else { normal },
-            cs, if i == 8 { 2 } else { 1 });
+        *gate = Gate::new(if i == 8 { double } else if i == 32 {
+            aether_pit_irq0 as *const () as u64
+        } else { normal }, cs, if i == 8 { 2 } else if i == 32 { 0 } else { 1 });
     }
     let descriptor = Idtr {
         limit: (size_of::<[Gate; 256]>() - 1) as u16,
