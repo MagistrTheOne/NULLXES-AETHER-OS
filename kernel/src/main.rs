@@ -132,6 +132,7 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
     ap::initialize(info,&mut mapper);
     work::initialize();
     shared::initialize();
+    debug::write(b"AETHER USER VA 16 MIB BUFFER LIMIT 8 MIB\n");
     process::initialize(mapper);
     if let Err(reason) = drivers::initialize() {
         debug::write(b"AETHER DRIVER INIT FAILED: ");
