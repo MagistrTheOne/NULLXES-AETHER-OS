@@ -1,6 +1,6 @@
 //! Kernel GUI IPC: owned staging/committed surfaces, bounded input events.
 //! A user never maps compositor memory, scanout, DMA or another owner's pixels.
-use core::{cell::UnsafeCell,ptr,sync::atomic::{AtomicU64,Ordering}};
+use core::{cell::UnsafeCell,sync::atomic::{AtomicU64,Ordering}};
 use crate::{debug,graphics::{Display,Rect},io::Action,memory::vmm,scheduler::{self,IrqGuard}};
 const W:usize=160;const H:usize=96;const PIXELS:usize=W*H;const EVENTS:usize=16;
 #[derive(Clone,Copy)]
@@ -41,7 +41,7 @@ pub(crate) fn dispatch(id:usize,op:u64,a:[u64;6])->Action{
             // UPLOAD(pixel_offset, user RGBX pointer, pixel_count)
             if a[0]>n as u64||a[2]==0||a[2]>1024||a[2]>n as u64-a[0]{return err(-22);}
             let bytes=a[2]*4;if !vmm::user_access(a[1],bytes,false){return err(-14);}
-            unsafe{ptr::copy_nonoverlapping(a[1]as*const u8,s.back[id].as_mut_ptr().add(a[0]as usize).cast::<u8>(),bytes as usize);}
+            unsafe{crate::usercopy::copy_raw(a[1]as*const u8,s.back[id].as_mut_ptr().add(a[0]as usize).cast::<u8>(),bytes as usize);}
             ok(a[2])
         }
         22=>{
@@ -56,7 +56,7 @@ pub(crate) fn dispatch(id:usize,op:u64,a:[u64;6])->Action{
             if !vmm::user_access(a[0],16,true){return err(-14);}
             let m=&mut s.meta[id];if m.len==0{return Action::Block(key(id));}
             let event=m.events[m.head];m.head=(m.head+1)%EVENTS;m.len-=1;
-            unsafe{ptr::copy_nonoverlapping(event.as_ptr().cast::<u8>(),a[0]as*mut u8,16);}
+            unsafe{crate::usercopy::copy_raw(event.as_ptr().cast::<u8>(),a[0]as*mut u8,16);}
             debug::write(b"AETHER USER GUI EVENT DELIVERED\n");ok(1)
         }
         _=>err(-38),
