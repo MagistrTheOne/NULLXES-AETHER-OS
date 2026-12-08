@@ -352,3 +352,29 @@ Scheduled syscall additions:
 Trusted desktop shell: ls PATH, cat PATH (first 96 bytes), mkdir PATH, touch PATH (create new), write PATH TEXT (replace RAM file), rm PATH, mv OLD NEW, chmod MODE PATH, exec /disk/apps/panel.elf, ps, kill PID. Files window adds /disk, nested navigation and Up. No visual redesign. Native app source apps/panel.rs (assembly payload in no_std Rust) and linker script apps/panel.ld are external to kernel, manually compiled to the ESP APPS/PANEL.ELF. PANEL changes its colors on focused click/key, Escape exits. PANEL.TXT is its user help file.
 
 Expected startup markers: AETHER MBR PARTITION ONLINE or AETHER GPT PARTITION ONLINE (superfloppy neither); AETHER FAT16 READONLY MOUNT ONLINE or AETHER FAT32 READONLY MOUNT ONLINE; AETHER PERSISTENT STORAGE READ ONLINE; AETHER USER GUI IPC ONLINE. Actual operation markers: AETHER TERMINAL DISK FILE READ, AETHER VFS MUTATION COMPLETED, AETHER DISK ELF PROCESS LAUNCHED, AETHER USER GUI SURFACE CREATED, AETHER USER GUI PRESENT ACCEPTED, AETHER USER GUI EVENT DELIVERED, AETHER APPLICATION TERMINATED BY PID (kill only), AETHER USER GUI SURFACE RECLAIMED, AETHER DISK APP REAP PASS. Previous boot validation remains required. No builds or QEMU runs performed by the authoring agent. DNS remains an open issue from the prior stage.
+
+
+## STAGE 08.0a / 08.1a / 08.2a / 08.3a — bounded network IPC, SMAP, CPU topology and memory ownership
+
+This is a foundation increment, not completion of general TCP/IP, SMP, ASLR or large-address-space support. Composer 2.5 visuals unchanged. The earlier 07.6–07.9 boot confirmed MBR/FAT16, disk file read and terminal command execution; external ELF/GUI input and FAT32/GPT remain unverified.
+
+Network: DNS adds bounded rejection diagnostics, accepts case-insensitive question names, handles ARP from the previously learned DNS endpoint and permits the learned gateway MAC as an alternative link-layer source for the exact DNS endpoint/transaction. DNS success remains dependent on the host resolver and runtime validation. One nonblocking UDP socket per external application, a fixed allowed peer 10.0.2.2:18081, unique ephemeral port among live sockets, one outstanding datagram, 256-byte payload and five-second reply deadline. No arbitrary remote destinations, general socket API, outgoing TCP client, VPN or TLS. Socket state and unsent owned datagrams are discarded on close, exit/fault/kill, link reset or lease expiry. Existing default-deny network policy remains.
+
+Security: optional SMAP enabled after the early Ring3 bootstrap, with checked page permissions and tightly scoped STAC/CLAC around user copies, including ELF population, VFS, IPC, GUI and syscall restart. Runtime interrupt entry clears inherited AC before entering Rust. The BSP keeps IF=0 during copies. Eight scheduler task stacks each have one unmapped low guard page, leaving 60 KiB usable; loader-owned guard frames are reserved, not returned to PMM. This does not cover all firmware/bootstrap/IST stacks. External static ELF stack top may shift by 0–15 pages using RDRAND if available; fixed fallback if unavailable. ELF code addresses remain fixed, so this is not full ASLR. Existing W^X, SMEP, CR3 and capability checks retained. No signing, secure boot or cryptographic code provenance yet.
+
+SMP foundation: CPUID topology leaves 0x1f/0xb or leaf 1 fallback, BSP APIC ID and APIC base-MSR status, IRQ-safe atomic spinlock applied to PMM allocation/free/snapshot. No ACPI/MADT handoff, AP startup, per-CPU TSS, IOAPIC routing, IPI, cross-core TLB shootdown or parallel scheduler. APs are intentionally not started while other globals are BSP-only. Reported logical count is per package, not an enumerated list of running CPUs.
+
+Memory: existing 2 MiB process region retained. Anonymous mapping allocates contiguous virtual pages backed by individually owned physical frames, RW/NX only, in page indices 256..479; cap 128 pages (512 KiB) per external application. Zero on allocation, rollback if allocation fails, ownership-checked partial unmap, wipe and local INVLPG before reclaim; normal process reaping also releases remaining mappings. Cannot unmap ELF or stack. Kernel heap now reuses aligned 16-byte units in the existing fixed 1 MiB arena; deallocation clears contents and bitmap. It is not a dynamically expanding heap. No shared-memory objects, large pages, demand paging or >4 GiB PMM yet.
+
+New scheduled syscalls (external-app capability only):
+26 MMAP(length_bytes) -> user VA or negative errno.
+27 MUNMAP(page_aligned_va,length_bytes) -> 0 or negative errno; all covered pages must be anonymous owned pages.
+28 SOCKET_OPEN(protocol=17,peer_port=18081) -> 1 (single owned handle).
+29 SOCKET_SEND(handle,src_ptr,len) -> queued byte count, negative errno.
+30 SOCKET_RECV(handle,dst_ptr,capacity) -> datagram length; -11 pending, -110 timeout, -90 insufficient buffer.
+31 SOCKET_CLOSE(handle) -> 0.
+No user pointer retained by socket service. Payload delivery is not authenticated. A local host UDP echo application at port 18081 is required for replies; no echo infrastructure is bundled.
+
+PANEL.ELF now allocates its actual 160x96 RGBX rendering buffer with MMAP and frees it on focused Escape before exit. Rebuild the external app and kernel manually. No author-side build, tests or QEMU run.
+
+Expected boot markers: AETHER SMAP ENABLED (or NOT SUPPORTED); AETHER CPU LOGICAL PER PACKAGE; AETHER SMP FOUNDATION ONLINE BSP ONLY; AETHER KERNEL STACK GUARDS ONLINE. On external PANEL execution: AETHER USER MMAP ONLINE, AETHER DISK ELF PROCESS LAUNCHED, AETHER USER GUI SURFACE CREATED, AETHER USER GUI PRESENT ACCEPTED, AETHER USER MUNMAP ONLINE (normal Escape), AETHER USER GUI SURFACE RECLAIMED, AETHER DISK APP REAP PASS. UDP markers only on app socket calls: AETHER UDP SOCKET OPEN PASS, AETHER UDP SOCKET TX QUEUED, AETHER UDP SOCKET RX PASS. DNS may still time out; inspect AETHER DNS DROP reasons.
