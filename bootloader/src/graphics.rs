@@ -4,17 +4,47 @@ use crate::boot_protocol::{
 };
 use uefi::Status;
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams};
-use uefi::proto::console::gop::{FrameBuffer, GraphicsOutput, PixelFormat};
+use uefi::proto::console::gop::{FrameBuffer, GraphicsOutput, Mode, ModeInfo, PixelFormat};
+
+fn compatible_mode(mode: &ModeInfo) -> bool {
+    let (width, height) = mode.resolution();
+    matches!(mode.pixel_format(), PixelFormat::Rgb | PixelFormat::Bgr)
+        && width != 0
+        && height != 0
+        && mode.stride() >= width
+        && mode
+            .stride()
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .is_some_and(|bytes| bytes <= isize::MAX as usize)
+}
+
+fn preferred(candidate: &ModeInfo, current: &ModeInfo) -> bool {
+    let (width, height) = candidate.resolution();
+    let (other_width, other_height) = current.resolution();
+    let full_hd = (width, height) == (1920, 1080);
+    let other_full_hd = (other_width, other_height) == (1920, 1080);
+    // Compare normalized distances from 16:9 without division or rounding.
+    let distance = (9 * width as u64).abs_diff(16 * height as u64);
+    let other_distance = (9 * other_width as u64).abs_diff(16 * other_height as u64);
+    let scaled_distance = u128::from(distance) * other_height as u128;
+    let other_scaled_distance = u128::from(other_distance) * height as u128;
+    full_hd
+        .cmp(&other_full_hd)
+        .then(other_scaled_distance.cmp(&scaled_distance))
+        .then((width as u64 * height as u64).cmp(&(other_width as u64 * other_height as u64)))
+        .is_gt()
+}
 
 pub(crate) fn discover(
     info: &mut AetherBootInfo,
     render: impl FnOnce(&mut Surface<'_>) -> bool,
 ) -> uefi::Result<bool> {
     let handle = boot::get_handle_for_protocol::<GraphicsOutput>()?;
-    // SAFETY: UEFI application execution is synchronous here. While the protocol
-    // is open, discovery and the renderer only access mode metadata and pixel
-    // memory. They call no firmware services that could change or uninstall
-    // GOP. No framebuffer or protocol reference escapes.
+    // SAFETY: This application uses GOP synchronously on the boot CPU, with no
+    // application callbacks or concurrent GOP access. QueryMode and SetMode
+    // operate on this installed interface. Mode records are owned copies, and
+    // no framebuffer borrow exists during mode selection or escapes rendering.
     let mut gop = unsafe {
         boot::open_protocol::<GraphicsOutput>(
             OpenProtocolParams {
@@ -25,7 +55,26 @@ pub(crate) fn discover(
             OpenProtocolAttributes::GetProtocol,
         )
     }?;
-    let mode = gop.get().ok_or(Status::NOT_FOUND)?.current_mode_info();
+    let original = gop.get().ok_or(Status::NOT_FOUND)?.current_mode_info();
+    let mut selected: Option<Mode> = None;
+    for mode in gop.modes().filter(|mode| compatible_mode(mode.info())) {
+        if selected
+            .as_ref()
+            .is_none_or(|best| preferred(mode.info(), best.info()))
+        {
+            selected = Some(mode);
+        }
+    }
+    if let Some(selected) = selected {
+        if *selected.info() != original {
+            // A failed change may still leave a usable active mode. Validate
+            // its readback exactly as after a successful change.
+            let _ = gop.set_mode(&selected);
+        }
+    }
+    // QueryMode has no framebuffer address or size. Only validate the actual
+    // memory range after reading back the active mode below.
+    let mode = gop.current_mode_info();
     info.capabilities |= CAP_GOP;
     let (width, height) = mode.resolution();
     info.framebuffer_width = width as u32;

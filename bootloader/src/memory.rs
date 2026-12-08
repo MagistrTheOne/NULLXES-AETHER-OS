@@ -1,6 +1,7 @@
 use uefi::Status;
-use uefi::boot::{self, MemoryAttribute, MemoryType};
-use uefi::mem::memory_map::MemoryMap;
+use uefi::boot::{MemoryAttribute, MemoryType};
+
+use crate::handoff::MemoryMap;
 
 const PAGE_BYTES: u64 = 4096;
 
@@ -19,18 +20,17 @@ pub(crate) enum DiscoveryError {
     Overflow,
 }
 
-pub(crate) fn discover() -> Result<BootInfo, DiscoveryError> {
-    let map = boot::memory_map(MemoryType::LOADER_DATA)
-        .map_err(|error| DiscoveryError::Firmware(error.status()))?;
+pub(crate) fn summarize(map: &MemoryMap) -> Result<BootInfo, DiscoveryError> {
+    let descriptors = map.descriptors();
     let mut info = BootInfo {
-        descriptor_count: map.len(),
+        descriptor_count: descriptors.len(),
         conventional_bytes: 0,
         reserved_regions: 0,
         runtime_regions: 0,
         boot_services_regions: 0,
     };
 
-    for descriptor in map.entries() {
+    for descriptor in descriptors {
         let bytes = descriptor
             .page_count
             .checked_mul(PAGE_BYTES)
@@ -41,7 +41,7 @@ pub(crate) fn discover() -> Result<BootInfo, DiscoveryError> {
             .checked_add(last_byte_offset)
             .ok_or(DiscoveryError::Overflow)?;
 
-        // Each counter increments at most once per descriptor and is bounded by map.len().
+        // Each counter increments at most once per descriptor.
         match descriptor.ty {
             MemoryType::CONVENTIONAL => {
                 info.conventional_bytes = info
@@ -66,6 +66,5 @@ pub(crate) fn discover() -> Result<BootInfo, DiscoveryError> {
         }
     }
 
-    // The owned map frees its pool buffer as this function returns.
     Ok(info)
 }

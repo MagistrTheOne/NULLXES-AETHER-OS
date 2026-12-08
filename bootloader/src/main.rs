@@ -3,12 +3,13 @@
 
 mod boot_protocol;
 mod graphics;
+mod handoff;
 mod memory;
 mod screen;
 
 use boot_protocol::{
     AetherBootInfo, CAP_GOP, PIXEL_BGR, PIXEL_BITMASK, PIXEL_BLT_ONLY, PIXEL_RGB, VALID_DISPLAY_MODE,
-    VALID_FRAMEBUFFER,
+    VALID_FRAMEBUFFER, VALID_PRELIMINARY_MEMORY_MAP,
 };
 use core::fmt::Write;
 use memory::DiscoveryError;
@@ -21,9 +22,19 @@ fn main() -> Status {
         return error.status();
     }
 
-    let discovery = memory::discover();
+    // Declare the buffer owner before BootInfo so the numeric address remains
+    // valid throughout BootInfo's lifetime, including early returns.
+    let snapshot;
     let mut boot_info = AetherBootInfo::new();
     let graphics = graphics::discover(&mut boot_info, screen::render);
+    snapshot = handoff::MemoryMap::capture();
+    let discovery = match &snapshot {
+        Ok(map) => {
+            map.publish_preliminary(&mut boot_info);
+            memory::summarize(map)
+        }
+        Err(error) => Err(DiscoveryError::Firmware(error.status())),
+    };
     if !matches!(&graphics, Ok(true))
         && text_fallback(&discovery, &boot_info, &graphics).is_err()
     {
@@ -68,6 +79,14 @@ fn text_fallback(
             env!("CARGO_PKG_VERSION")
         )?;
         writeln!(console, "\nAETHER MEMORY DISCOVERY")?;
+        if boot_info.validity & VALID_PRELIMINARY_MEMORY_MAP != 0 {
+            writeln!(console, "MEMORY MAP: PRELIMINARY")?;
+            writeln!(
+                console,
+                "DESCRIPTOR STRIDE: {} BYTES / VERSION: {}",
+                boot_info.memory_descriptor_stride, boot_info.memory_descriptor_version
+            )?;
+        }
         match discovery {
             Ok(info) => {
                 writeln!(console, "MEMORY DESCRIPTORS: {}", info.descriptor_count)?;
