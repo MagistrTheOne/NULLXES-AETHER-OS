@@ -1,7 +1,7 @@
 //! VirtIO 1.x GPU, modern PCI transport, kernel-owned 2D resource.
 //! One fixed, permanently reserved DMA backing store and synchronous controlq.
-//! Optional VIRGL capability/context transport. No raw user submissions,
-//! shader execution, IOMMU, or native physical GPU support.
+//! Optional VIRGL context transport and fixed renderer operations.
+//! No raw user submissions, IOMMU, or native physical GPU support.
 use core::{cell::UnsafeCell,ptr,sync::atomic::{fence,Ordering}};
 use crate::{debug,graphics::Rect,memory::vmm::Mapper,pci::{self,Bar,Device},scheduler::IrqGuard};
 
@@ -122,7 +122,7 @@ impl Capset{const EMPTY:Self=Self{id:0,version:0,size:0};}
 #[derive(Clone,Copy)]
 struct Context{pid:u64,handle:u64}
 impl Context{const EMPTY:Self=Self{pid:0,handle:0};}
-struct Gpu{common:u64,notify:u64,dma:u64,stage_pa:u64,offered:u32,negotiated:u32,capsets:u32,known:usize,sets:[Capset;CAPSET_LIMIT],contexts:[Context;crate::scheduler::MAX],avail:u16,used:u16,fence_id:u64,width:usize,height:usize,scanout:u32,online:bool,first:bool,next:u64,resources:[Resource;crate::scheduler::MAX]}
+struct Gpu{compute_verified:bool,common:u64,notify:u64,dma:u64,stage_pa:u64,offered:u32,negotiated:u32,capsets:u32,known:usize,sets:[Capset;CAPSET_LIMIT],contexts:[Context;crate::scheduler::MAX],avail:u16,used:u16,fence_id:u64,width:usize,height:usize,scanout:u32,online:bool,first:bool,next:u64,resources:[Resource;crate::scheduler::MAX]}
 impl Gpu{
     fn quarantine(&mut self){
         self.online=false;
@@ -249,7 +249,7 @@ fn attach(mapper:&mut Mapper,dev:Device)->Result<Gpu,&'static str>{
     }
     fence(Ordering::SeqCst);write16(p,28,1);
     write8(p,20,ACK|DRIVER|FEATURES_OK|DRIVER_OK);
-    let mut gpu=Gpu{common:c,notify:doorbell,dma,stage_pa,offered,negotiated,capsets,known:0,sets:[Capset::EMPTY;CAPSET_LIMIT],contexts:[Context::EMPTY;crate::scheduler::MAX],avail:0,used:0,fence_id:0,width:0,height:0,scanout:0,online:true,first:true,next:1,resources:[Resource::EMPTY;crate::scheduler::MAX]};
+    let mut gpu=Gpu{compute_verified:false,common:c,notify:doorbell,dma,stage_pa,offered,negotiated,capsets,known:0,sets:[Capset::EMPTY;CAPSET_LIMIT],contexts:[Context::EMPTY;crate::scheduler::MAX],avail:0,used:0,fence_id:0,width:0,height:0,scanout:0,online:true,first:true,next:1,resources:[Resource::EMPTY;crate::scheduler::MAX]};
     if let Err(e)=gpu.prepare(pixels){gpu.quarantine();return Err(e);}
     if gpu.negotiated&VIRGL!=0{
         if let Err(e)=gpu.enumerate_capsets(){gpu.quarantine();return Err(e);}
@@ -267,7 +267,8 @@ pub(crate) fn initialize(mapper:&mut Mapper){
             debug::write(b"AETHER GPU OFFSCREEN RESOURCE SERVICE ONLINE\n");
             if accelerated{debug::write(b"AETHER GPU VIRGL CONTEXT TRANSPORT ONLINE\n");}
             else{debug::write(b"AETHER GPU COMPUTE BACKEND UNAVAILABLE 2D ONLY\n");}
-            debug::write(b"AETHER GPU SHADER EXECUTION NOT IMPLEMENTED\n");
+            if accelerated{debug::write(b"AETHER GPU BOUNDED RENDERER SERVICE ONLINE\n");}
+            else{debug::write(b"AETHER GPU SHADER EXECUTION UNAVAILABLE\n");}
         }
         Err(e)=>{debug::write(b"AETHER VIRTIO GPU UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");}
     }
@@ -365,7 +366,7 @@ pub(crate) fn dispatch(slot:usize,op:u64,a:[u64;6])->u64{
                 // Version, online, offered features, negotiated features,
                 // capset count (unknown = MAX), compute backend, max width/height.
                 let mut wire=[0u8;32];
-                for (i,v) in [1,1,g.offered,g.negotiated,g.capsets,0,128,128].into_iter().enumerate(){put32(&mut wire,i*4,v);}
+                for (i,v) in [1,1,g.offered,g.negotiated,g.capsets,u32::from(g.compute_verified),128,128].into_iter().enumerate(){put32(&mut wire,i*4,v);}
                 if !crate::usercopy::write(a[0],&wire){return Err(-14);}Ok(32)
             }
             43=>g.resource_create(slot,pid,a[0],a[1]),
@@ -381,6 +382,21 @@ pub(crate) fn dispatch(slot:usize,op:u64,a:[u64;6])->u64{
                 let c=g.contexts[slot];
                 if c.handle==0||c.handle!=a[0]||c.pid!=pid{return Err(-9);}
                 g.context_close(slot)
+            }
+            50=>{
+                if a[0]>7||a[2]<1024{return Err(-22);}
+                if !crate::memory::vmm::user_access(a[1],1024,true){return Err(-14);}
+                let pixels=g.clear_target(a[0]as u32)?;
+                if !crate::usercopy::write(a[1],&pixels){return Err(-14);}Ok(1024)
+            }
+            51=>{
+                if a[1]<32||a[3]<16{return Err(-90);}
+                if !crate::memory::vmm::user_access(a[2],16,true){return Err(-14);}
+                let mut input=[0u8;32];if !crate::usercopy::read(a[0],&mut input){return Err(-14);}
+                let mut words=[0u32;8];for (i,v) in words.iter_mut().enumerate(){*v=u32::from_le_bytes(input[i*4..i*4+4].try_into().unwrap());}
+                let values=g.add4(words)?;let mut output=[0u8;16];
+                for (i,v) in values.into_iter().enumerate(){put32(&mut output,i*4,v);}
+                if !crate::usercopy::write(a[2],&output){return Err(-14);}Ok(16)
             }
             _=>Err(-38),
         }
@@ -481,4 +497,209 @@ pub(crate) fn shell_capset(index:usize)->Option<(u32,u32,u32)>{
     let g=(unsafe{&*GPU.0.get()}).as_ref()?;
     if !g.online||index>=g.known{return None;}
     let c=g.sets[index];Some((c.id,c.version,c.size))
+}
+
+
+// The scratch resource/context IDs live outside the persistent slot ranges.
+// One bounded operation at a time on BSP, with IF=0. A failed fence quarantines
+// the whole device and its permanent DMA buffers; no ambiguous ID reuse.
+const SCRATCH:u32=0x1000;
+const SCRATCH_CTX:u32=0x1000;
+const SURFACE:u32=1;
+const SHADER:u32=2;
+const FORMAT_BGRA8:u32=1;
+const FORMAT_R8:u32=64;
+const RENDER_TARGET:u32=2;
+const SHADER_BUFFER:u32=1<<14;
+const COMPUTE_STAGE:u32=5;
+const SIDE:u32=16;
+const TILE_BYTES:usize=1024;
+const ADD_BYTES:usize=48;
+
+// VirGL2 append-only capability layout: v1 308 bytes, then v2 fields.
+// These offsets are from virgl_hw.h; never cast a variable wire blob to a
+// native struct or read beyond its returned length.
+const CAPS_RENDER_MASK:usize=68;
+const CAPS_FEATURES:usize=388;
+const CAPS_SSBO:usize=428;
+const CAPS_INVOCATIONS:usize=448;
+const CAPS_GRID:usize=456;
+const CAPS_BLOCK:usize=468;
+#[derive(Clone,Copy)]
+struct RendererCaps{render:bool,compute:bool}
+struct Encoder{bytes:[u8;480],len:usize}
+impl Encoder{
+    fn new()->Self{Self{bytes:[0;480],len:0}}
+    fn word(&mut self,v:u32)->Result<(),i64>{
+        if self.len+4>self.bytes.len(){return Err(-90);}
+        put32(&mut self.bytes,self.len,v);self.len+=4;Ok(())
+    }
+    fn header(&mut self,op:u8,obj:u8,words:usize)->Result<(),i64>{
+        if words>u16::MAX as usize||self.len+4+words*4>self.bytes.len(){return Err(-90);}
+        self.word(u32::from(op)|(u32::from(obj)<<8)|((words as u32)<<16))
+    }
+    fn cmd(&mut self,op:u8,obj:u8,words:&[u32])->Result<(),i64>{
+        self.header(op,obj,words.len())?;
+        for &v in words{self.word(v)?;}Ok(())
+    }
+    fn shader(&mut self,text:&[u8])->Result<(),i64>{
+        if text.is_empty()||text.last()!=Some(&0){return Err(-22);}
+        let words=text.len().div_ceil(4);
+        self.header(1,4,5+words)?;
+        // Shader handle, stage, total text length, token capacity, local memory.
+        for v in [SHADER,COMPUTE_STAGE,text.len()as u32,256,0]{self.word(v)?;}
+        self.bytes[self.len..self.len+text.len()].copy_from_slice(text);
+        self.len+=words*4;Ok(())
+    }
+}
+const ADD_SHADER:&[u8]=b"COMP\n\
+PROPERTY CS_FIXED_BLOCK_WIDTH 1\n\
+PROPERTY CS_FIXED_BLOCK_HEIGHT 1\n\
+PROPERTY CS_FIXED_BLOCK_DEPTH 1\n\
+DCL BUFFER[0]\n\
+DCL TEMP[0..2]\n\
+IMM[0] UINT32 {0, 16, 32, 0}\n\
+LOAD TEMP[0], BUFFER[0], IMM[0].xxxx\n\
+LOAD TEMP[1], BUFFER[0], IMM[0].yyyy\n\
+UADD TEMP[2], TEMP[0], TEMP[1]\n\
+STORE BUFFER[0].xyzw, IMM[0].zzzz, TEMP[2]\n\
+END\n\0";
+
+impl Gpu{
+    fn renderer_caps(&mut self)->Result<RendererCaps,i64>{
+        if !self.online||self.negotiated&VIRGL==0{return Err(-95);}
+        let cap=self.sets[..self.known].iter().copied().find(|c|c.id==2)
+            .or_else(||self.sets[..self.known].iter().copied().find(|c|c.id==1)).ok_or(-95i64)?;
+        if cap.size as usize>RESP_CAP-24||cap.size<72{return Err(-95);}
+        let mut b=[0;8];put32(&mut b,0,cap.id);put32(&mut b,4,cap.version);
+        let len=self.exchange(0x0109,0,&b,OK_CAPSET,24+cap.size as usize).map_err(|_|-5i64)?-24;
+        if len!=cap.size as usize{self.quarantine();return Err(-5);}
+        let field=|offset:usize|read32(ctrl(),RESP+24+offset);
+        let render=field(CAPS_RENDER_MASK)&(1<<FORMAT_BGRA8)!=0;
+        let compute=cap.id==2&&len>=CAPS_BLOCK+12
+            &&field(CAPS_FEATURES)&0xc0==0xc0
+            &&field(CAPS_SSBO)>0&&field(CAPS_INVOCATIONS)>0
+            &&(0..3).all(|i|field(CAPS_GRID+i*4)>0&&field(CAPS_BLOCK+i*4)>0);
+        Ok(RendererCaps{render,compute})
+    }
+    fn scratch_create(&mut self,target:u32,format:u32,bind:u32,w:u32,h:u32,bytes:usize)->Result<(),i64>{
+        if bytes==0||bytes>STAGING_BYTES{return Err(-22);}
+        let has2=self.sets[..self.known].iter().any(|c|c.id==2);
+        let capset=if self.negotiated&CONTEXT_INIT!=0{if has2{2}else{1}}
+            else if self.sets[..self.known].iter().all(|c|matches!(c.id,1|2)){0}else{return Err(-95);};
+        let name=b"AETHER-RENDER";
+        let mut context=[0u8;72];put32(&mut context,0,name.len()as u32);put32(&mut context,4,capset);
+        context[8..8+name.len()].copy_from_slice(name);
+        self.exchange(0x0200,SCRATCH_CTX,&context,OK_NODATA,24).map_err(|_|-5i64)?;
+        // RESOURCE_CREATE_3D: single level, single layer, no MSAA.
+        let mut resource=[0u8;48];
+        for (i,v) in [SCRATCH,target,format,bind,w,h,1,1,0,0,0,0].into_iter().enumerate(){put32(&mut resource,4*i,v);}
+        self.exchange(0x0204,SCRATCH_CTX,&resource,OK_NODATA,24).map_err(|_|-5i64)?;
+        let mut attach=[0;24];put32(&mut attach,0,SCRATCH);put32(&mut attach,4,1);
+        attach[8..16].copy_from_slice(&self.stage_pa.to_le_bytes());put32(&mut attach,16,bytes as u32);
+        self.command(0x0106,&attach,OK_NODATA).map_err(|_|-5i64)?;
+        let mut ctxres=[0;8];put32(&mut ctxres,0,SCRATCH);
+        self.exchange(0x0202,SCRATCH_CTX,&ctxres,OK_NODATA,24).map_err(|_|-5i64)?;
+        Ok(())
+    }
+    fn scratch_destroy(&mut self)->Result<(),i64>{
+        let mut r=[0;8];put32(&mut r,0,SCRATCH);
+        // Destroy the context first so bound surfaces/shaders release their
+        // renderer references; then detach the guest backing and unref resource.
+        self.exchange(0x0201,SCRATCH_CTX,&[],OK_NODATA,24).map_err(|_|-5i64)?;
+        self.command(0x0107,&r,OK_NODATA).map_err(|_|-5i64)?;
+        self.command(0x0102,&r,OK_NODATA).map_err(|_|-5i64)?;
+        unsafe{ptr::write_bytes(staging(),0,STAGING_BYTES);}
+        Ok(())
+    }
+    fn scratch_submit(&mut self,encoder:&Encoder)->Result<(),i64>{
+        if encoder.len==0||encoder.len%4!=0{return Err(-22);}
+        let mut body=[0u8;488];put32(&mut body,0,encoder.len as u32);
+        body[8..8+encoder.len].copy_from_slice(&encoder.bytes[..encoder.len]);
+        self.exchange(0x0207,SCRATCH_CTX,&body[..8+encoder.len],OK_NODATA,24).map_err(|_|-5i64)?;
+        Ok(())
+    }
+    fn scratch_transfer(&mut self,to_host:bool,w:u32,h:u32,stride:u32)->Result<(),i64>{
+        let mut body=[0;48];
+        // x/y/z=0, box extent, offset=0, resource, level=0, row/layer pitch.
+        put32(&mut body,12,w);put32(&mut body,16,h);put32(&mut body,20,1);
+        put32(&mut body,32,SCRATCH);put32(&mut body,40,stride);put32(&mut body,44,stride*h);
+        fence(Ordering::SeqCst);
+        self.exchange(if to_host{0x0205}else{0x0206},SCRATCH_CTX,&body,OK_NODATA,24).map_err(|_|-5i64)?;
+        fence(Ordering::SeqCst);Ok(())
+    }
+    fn clear_target(&mut self,rgb:u32)->Result<[u8;TILE_BYTES],i64>{
+        if rgb>7{return Err(-22);}
+        if !self.renderer_caps()?.render{return Err(-95);}
+        // Exact endpoint colors 0 and 1, expressed as IEEE-754 bits.
+        let one=0x3f800000u32;
+        let mut enc=Encoder::new();
+        enc.cmd(1,8,&[SURFACE,SCRATCH,FORMAT_BGRA8,0,0])?;
+        enc.cmd(5,0,&[1,0,SURFACE])?;
+        enc.cmd(7,0,&[4,if rgb&1!=0{one}else{0},if rgb&2!=0{one}else{0},if rgb&4!=0{one}else{0},one,0,0,0])?;
+        self.scratch_create(2,FORMAT_BGRA8,RENDER_TARGET,SIDE,SIDE,TILE_BYTES)?;
+        // Seed the actual texture with a deliberately different pattern,
+        // preventing a skipped clear from appearing successful.
+        unsafe{ptr::write_bytes(staging(),0xa5,TILE_BYTES);}
+        self.scratch_transfer(true,SIDE,SIDE,SIDE*4)?;
+        self.scratch_submit(&enc)?;
+        unsafe{ptr::write_bytes(staging(),0x5a,TILE_BYTES);}
+        self.scratch_transfer(false,SIDE,SIDE,SIDE*4)?;
+        let mut out=[0u8;TILE_BYTES];
+        for (i,v) in out.iter_mut().enumerate(){*v=unsafe{ptr::read_volatile(staging().add(i))};}
+        self.scratch_destroy()?;
+        let expected=[if rgb&4!=0{255}else{0},if rgb&2!=0{255}else{0},if rgb&1!=0{255}else{0},255];
+        if !out.chunks_exact(4).all(|p|p==expected){debug::write(b"AETHER GPU RENDER READBACK MISMATCH\n");return Err(-5);}
+        debug::write(b"AETHER GPU RENDER CLEAR READBACK PASS\n");Ok(out)
+    }
+    fn add4(&mut self,words:[u32;8])->Result<[u32;4],i64>{
+        self.compute_verified=false;
+        if !self.renderer_caps()?.compute{return Err(-95);}
+        let mut enc=Encoder::new();
+        enc.shader(ADD_SHADER)?;
+        enc.cmd(31,0,&[SHADER,COMPUTE_STAGE])?;
+        enc.cmd(34,0,&[COMPUTE_STAGE,0,0,ADD_BYTES as u32,SCRATCH])?;
+        enc.cmd(37,0,&[1,1,1,1,1,1,0,0])?;
+        enc.cmd(36,0,&[0xfff])?;
+        let mut expected=[0u32;4];let mut wire=[0u8;ADD_BYTES];
+        for (i,v) in words.into_iter().enumerate(){put32(&mut wire,i*4,v);}
+        for i in 0..4{expected[i]=words[i].wrapping_add(words[i+4]);put32(&mut wire,32+i*4,!expected[i]);}
+        self.scratch_create(0,FORMAT_R8,SHADER_BUFFER,ADD_BYTES as u32,1,ADD_BYTES)?;
+        unsafe{ptr::copy_nonoverlapping(wire.as_ptr(),staging(),ADD_BYTES);}
+        self.scratch_transfer(true,ADD_BYTES as u32,1,ADD_BYTES as u32)?;
+        self.scratch_submit(&enc)?;
+        // Poison readback memory, including result lanes, with values that
+        // cannot equal the expected output. CPU never writes the result here.
+        unsafe{ptr::write_bytes(staging(),0xa5,ADD_BYTES);}
+        for i in 0..4{write32(staging(),32+i*4,!expected[i]);}
+        self.scratch_transfer(false,ADD_BYTES as u32,1,ADD_BYTES as u32)?;
+        let mut out=[0u32;4];
+        let input_ok=(0..8).all(|i|read32(staging(),i*4)==words[i]);
+        for (i,v) in out.iter_mut().enumerate(){*v=read32(staging(),32+i*4);}
+        self.scratch_destroy()?;
+        if !input_ok||out!=expected{debug::write(b"AETHER GPU COMPUTE READBACK MISMATCH\n");return Err(-5);}
+        self.compute_verified=true;
+        debug::write(b"AETHER GPU COMPUTE SHADER ADD4 READBACK PASS\n");
+        Ok(out)
+    }
+}
+pub(crate) fn shell_features()->Result<(bool,bool),i64>{
+    let _g=IrqGuard::new();
+    let g=(unsafe{&mut*GPU.0.get()}).as_mut().ok_or(-19i64)?;
+    let c=g.renderer_caps()?;Ok((c.render,c.compute))
+}
+pub(crate) fn shell_clear()->Result<u32,i64>{
+    let _g=IrqGuard::new();
+    let g=(unsafe{&mut*GPU.0.get()}).as_mut().ok_or(-19i64)?;
+    let p=g.clear_target(2)?;
+    Ok(u32::from_le_bytes(p[..4].try_into().unwrap()))
+}
+pub(crate) fn shell_add(words:[u32;8])->Result<[u32;4],i64>{
+    let _g=IrqGuard::new();
+    let g=(unsafe{&mut*GPU.0.get()}).as_mut().ok_or(-19i64)?;
+    g.add4(words)
+}
+pub(crate) fn compute_verified()->bool{
+    let _g=IrqGuard::new();
+    (unsafe{&*GPU.0.get()}).as_ref().is_some_and(|g|g.online&&g.compute_verified)
 }
