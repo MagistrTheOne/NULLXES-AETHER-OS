@@ -220,6 +220,7 @@ pub(crate) struct AddressSpace {
     kernel_root: u64,
     leaves: [u64; 512],
     dynamic: [bool;512],
+    shared: [bool;512],
 }
 impl AddressSpace {
     pub(crate) fn root(&self) -> u64 { self.root }
@@ -278,7 +279,7 @@ impl Mapper {
             Self::write(tables[1], slot(crate::user::USER_BASE, 30), tables[2] | P | RW | 4);
             Self::write(tables[2], slot(crate::user::USER_BASE, 21), tables[3] | P | RW | 4);
         }
-        Ok(AddressSpace { root: tables[0], tables, kernel_root: self.root, leaves: [0; 512], dynamic:[false;512] })
+        Ok(AddressSpace { root: tables[0], tables, kernel_root: self.root, leaves: [0; 512], dynamic:[false;512], shared:[false;512] })
     }
     fn release_table(&mut self, pa: u64) {
         let n = ((pa - self.root) / PAGE) as usize;
@@ -324,7 +325,7 @@ impl Mapper {
         for (i, &pa) in space.leaves.iter().enumerate() {
             if pa != 0 {
                 unsafe { Self::write(space.tables[3], i, 0); }
-                memory::free_frame(pa)?;
+                if space.shared[i]{crate::shared::release_mapping(pa)?;}else{memory::free_frame(pa)?;}
             }
         }
         for &pa in space.tables.iter().rev() { self.release_table(pa); }
@@ -337,6 +338,33 @@ impl Mapper {
 impl AddressSpace{
     fn active(&self)->bool{
         (unsafe{read_cr3()}&ADDR)==self.root&&crate::cpu::instructions::read_rflags()&0x200==0
+    }
+    /// One object page in the existing user VA window. The object registry
+    /// owns the frame; a mapping does not transfer PMM ownership to this CR3.
+    pub(crate) fn attach_shared(&mut self,pa:u64,zero:bool)->Result<u64,i64>{
+        if !self.active(){return Err(-13);}
+        if pa==0||pa&4095!=0{return Err(-22);}
+        if self.leaves.iter().enumerate().any(|(i,&p)|p==pa&&self.shared[i]){return Err(-17);}
+        if self.shared.iter().filter(|&&b|b).count()>=8{return Err(-12);}
+        let i=(256..480).find(|&i|self.leaves[i]==0).ok_or(-12i64)?;
+        let va=crate::user::USER_BASE+i as u64*PAGE;
+        unsafe{
+            Mapper::write(self.tables[3],i,pa|P|RW|4|NX);
+            asm!("invlpg [{}]",in(reg)va,options(nostack,preserves_flags));
+            if zero{crate::usercopy::zero_raw(va as *mut u8,PAGE as usize);}
+        }
+        self.leaves[i]=pa;self.shared[i]=true;
+        Ok(va)
+    }
+    pub(crate) fn detach_shared(&mut self,pa:u64)->Result<(),i64>{
+        if !self.active(){return Err(-13);}
+        let i=(256..480).find(|&i|self.shared[i]&&self.leaves[i]==pa).ok_or(-9i64)?;
+        let va=crate::user::USER_BASE+i as u64*PAGE;
+        unsafe{
+            Mapper::write(self.tables[3],i,0);
+            asm!("invlpg [{}]",in(reg)va,options(nostack,preserves_flags));
+        }
+        self.leaves[i]=0;self.shared[i]=false;Ok(())
     }
     /// Reserve at most 128 anonymous pages per process in the upper portion
     /// of the existing 2 MiB user region. Do not touch ELF or stack mappings.
