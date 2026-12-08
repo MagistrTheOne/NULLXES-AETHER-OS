@@ -27,7 +27,7 @@ fn probe(bus: u8, slot: u8, function: u8) -> Option<Device> {
         interface: (class>>8) as u8, header: (read(bus, slot, function, 12)>>16) as u8 })
 }
 impl Device {
-    fn config(&self, offset: u8) -> u32 { read(self.bus, self.slot, self.function, offset) }
+    pub(crate) fn config(&self, offset: u8) -> u32 { read(self.bus, self.slot, self.function, offset) }
     pub(crate) fn bars(&self) -> [Option<Bar>; 6] {
         let mut result = [None; 6];
         let count = match self.header & 0x7f { 0 => 6, 1 => 2, _ => 0 };
@@ -53,6 +53,11 @@ impl Device {
             index += 1;
         }
         result
+    }
+    pub(crate) fn disable_intx(&self) {
+        let command = self.config(4) as u16;
+        outl(0xcf8, address(self.bus, self.slot, self.function, 4));
+        outw(0xcfc, command | (1 << 10));
     }
     /// Only command low half is written; PCI status contains W1C bits.
     pub(crate) fn enable_memory_busmaster(&self) {
