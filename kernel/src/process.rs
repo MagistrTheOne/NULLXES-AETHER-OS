@@ -123,7 +123,7 @@ pub(crate) fn spawn_disk(path:&[u8])->Result<u64,&'static str>{
         let pid=m.next_pid;
         m.next_pid=pid.checked_add(1).ok_or("PID exhausted")?;
         let mapper=m.mapper.as_mut().ok_or("process mapper offline")?;
-        let app=elf::load(mapper,&buf[..len])?;
+        let app=elf::load_disk(mapper,&buf[..len])?;
         let id=match scheduler::spawn_user(pid,app.space.root(),app.entry,app.stack){
             Ok(id)=>id,Err(e)=>{mapper.destroy_space(app.space)?;return Err(e);}
         };
