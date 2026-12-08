@@ -40,7 +40,7 @@ try {
                 if ($null -eq $value) { $value = '' }
                 $value = ([string]$value -split '[\r\n]', 2)[0]
                 $value = $value -replace '[^\x20-\x7e]', ''
-                if ($value.Length -gt 96) { $value = $value.Substring(0, 96) }
+                if ($value.Length -gt 96) { Write-Warning 'Clipboard line exceeds 96 characters; paste rejected.'; $value = '' }
                 $hex = [BitConverter]::ToString([Text.Encoding]::ASCII.GetBytes($value)).Replace('-', '').ToLowerInvariant()
                 $reply = [Text.Encoding]::ASCII.GetBytes("V $id $hex" + [char]10)
                 $stream.Write($reply, 0, $reply.Length)
