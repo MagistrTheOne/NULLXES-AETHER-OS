@@ -4,7 +4,7 @@
 use crate::{storage,debug,scheduler::IrqGuard};
 use core::cell::UnsafeCell;
 const SECTOR:usize=512;
-const MAX_CHAIN:u32=8192;
+const MAX_CHAIN:u32=1024;
 const ESP:[u8;16]=[0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b];
 const BASIC:[u8;16]=[0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7];
 fn u16at(b:&[u8],o:usize)->u16{u16::from_le_bytes([b[o],b[o+1]])}
@@ -106,10 +106,11 @@ impl Volume{
     fn root(self)->File{File{cluster:self.root_cluster,size:0,dir:true}}
     fn walk(self,dir:File,mut visit:impl FnMut(Entry)->bool)->Result<(),&'static str>{
         if !dir.dir{return Err("not directory");}
-        let mut cluster=dir.cluster;let mut walked=0;
+        let mut cluster=dir.cluster;let mut walked=0;let mut sectors=0;
         loop{
             let (start,count)=if cluster==0&&!self.fat32{(self.root,self.root_sectors)}else{(self.sector(cluster)?,u64::from(self.spc))};
             for s in start..start+count{
+                sectors+=1;if sectors>1024{return Err("FAT directory sector limit");}
                 let b=read(s)?;
                 for e in b.chunks_exact(32){
                     if e[0]==0{return Ok(());}
@@ -121,6 +122,7 @@ impl Volume{
                     if ext!=0{entry.name[base]=b'.';entry.name[base+1..base+1+ext].copy_from_slice(&e[8..8+ext]);entry.len+=1+ext;}
                     let low=u32::from(u16at(e,26));let high=if self.fat32{u32::from(u16at(e,20))<<16}else{0};
                     entry.file=File{cluster:(high|low)&0x0fff_ffff,size:u32at(e,28),dir:e[11]&16!=0};
+                    if (entry.file.dir||entry.file.size!=0)&&!self.valid(entry.file.cluster){continue;}
                     if !visit(entry){return Ok(());}
                 }
             }
