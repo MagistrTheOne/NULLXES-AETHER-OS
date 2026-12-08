@@ -219,7 +219,7 @@ fn prepare(mapper:&mut Mapper,base:u64,id:u32)->Result<(),&'static str>{
     Ok(())
 }
 /// No references to BSP scheduler, allocator, user tables, or device state.
-fn descriptors(){
+fn descriptors()->bool{
     let ap=ptr::addr_of_mut!(AP);
     unsafe{
         let gdt=ptr::addr_of_mut!((*ap).gdt).cast::<u64>();
@@ -248,6 +248,15 @@ fn descriptors(){
         asm!("lgdt [{}]",in(reg)&gdtr,options(readonly,nostack,preserves_flags));
         asm!("ltr ax",in("ax")0x20u16,options(nostack,preserves_flags));
         asm!("lidt [{}]",in(reg)&idtr,options(readonly,nostack,preserves_flags));
+        let mut actual_gdt=Dtr{limit:0,base:0};
+        let mut actual_idt=Dtr{limit:0,base:0};
+        let tr:u16;let cs:u16;
+        asm!("sgdt [{}]",in(reg)&mut actual_gdt,options(nostack,preserves_flags));
+        asm!("sidt [{}]",in(reg)&mut actual_idt,options(nostack,preserves_flags));
+        asm!("str ax",out("ax")tr,options(nomem,nostack,preserves_flags));
+        asm!("mov ax, cs",out("ax")cs,options(nomem,nostack,preserves_flags));
+        tr==0x20&&cs==0x18&&actual_gdt.limit==47&&actual_gdt.base==gdt as u64&&
+            actual_idt.limit==4095&&actual_idt.base==idt as u64
     }
 }
 fn local_cpu(){
@@ -278,7 +287,7 @@ fn stop()->!{
 }
 #[unsafe(no_mangle)]
 extern "sysv64" fn aether_ap_entry(expected:u32)->!{
-    descriptors();
+    if !descriptors(){stop();}
     local_cpu();
     if rdmsr(0x277)!=BSP_PAT.load(Ordering::Acquire){stop();}
     let base=rdmsr(0x1b);
