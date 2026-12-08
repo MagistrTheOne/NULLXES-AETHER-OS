@@ -171,7 +171,7 @@ fn execute(s:&mut Scene){
     s.command_len=0;refresh(s);
     let c=command.bytes();
     if c==b"clear"{s.lines=[Line::EMPTY;12];s.line_count=0;}
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");}
     else if c==b"version"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
     else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 16 MiB / anonymous 8 MiB");}
@@ -181,15 +181,33 @@ fn execute(s:&mut Scene){
         say(s,if s.net.dns_failed{b"DNS: failed"}else if s.net.level>=5{b"DNS: A answer"}else{b"DNS: pending"});
     }
     else if c==b"gpu"{
-        let (online,features,capsets,resources)=crate::gpu::status();
+        let (online,features,capsets,resources,negotiated,known,contexts)=crate::gpu::status();
         say(s,if online{b"VirtIO GPU: 2D online"}else{b"VirtIO GPU: offline"});
-        say(s,if features&1!=0{b"VIRGL advertised / not negotiated"}else{b"VIRGL not advertised"});
+        say(s,if online&&negotiated&1!=0{b"VIRGL context transport online"}else if features&1!=0{b"VIRGL offered / inactive"}else{b"VIRGL not advertised"});
         let mut l=Line::EMPTY;
         if capsets==u32::MAX{let _=l.write_str("Capset count: unknown");}
         else{let _=write!(l,"Capset count: {}",capsets);}
         push(s,l);
         let mut l=Line::EMPTY;let _=write!(l,"Offscreen resources: {}",resources);push(s,l);
+        let mut l=Line::EMPTY;let _=write!(l,"Known capsets: {} / contexts: {}",known,contexts);push(s,l);
         say(s,b"GPU compute backend: unavailable");
+    }
+    else if c==b"gpucaps"{
+        let (_,_,_,_,_,known,_)=crate::gpu::status();
+        if known==0{say(s,b"No negotiated renderer capsets");}
+        for i in 0..known{
+            if let Some((id,v,n))=crate::gpu::shell_capset(i){
+                let mut l=Line::EMPTY;let _=write!(l,"Capset {}: v{} / {} bytes",id,v,n);push(s,l);
+            }
+        }
+    }
+    else if c==b"gpuctx"||c==b"gpuclose"{
+        let mut l=Line::EMPTY;
+        match crate::gpu::shell_context(c==b"gpuctx"){
+            Ok(h)=>{if c==b"gpuctx"{let _=write!(l,"Renderer context {}",h);}else{let _=l.write_str("Renderer context closed");}}
+            Err(e)=>{let _=write!(l,"GPU context errno {}",e);}
+        }
+        push(s,l);
     }
     else if c==b"shm"{
         let (objects,pages,maps)=crate::shared::status();
