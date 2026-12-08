@@ -225,6 +225,7 @@ pub(crate) unsafe fn initialize(info: &AetherBootInfo) -> Result<(), &'static st
 /// This is a physical address, NOT a dereferenceable pointer.
 #[allow(dead_code)]
 pub(crate) fn allocate_frame() -> Option<u64> {
+    let _irq = crate::scheduler::IrqGuard::new();
     // SAFETY: early single-CPU initialization; no interrupts or concurrent access.
     let state = unsafe { &mut *PMM.0.get() };
     if !state.initialized {
@@ -251,6 +252,7 @@ pub(crate) fn allocate_frame() -> Option<u64> {
 /// Only frames allocated by allocate_frame() may be returned.
 #[allow(dead_code)]
 pub(crate) fn free_frame(address: u64) -> Result<(), &'static str> {
+    let _irq = crate::scheduler::IrqGuard::new();
     if address == 0 || address >= MAX_PHYSICAL || address & (PAGE_SIZE - 1) != 0 {
         return Err("invalid physical frame");
     }
@@ -271,4 +273,10 @@ pub(crate) fn free_frame(address: u64) -> Result<(), &'static str> {
     state.allocated[slot] &= !mask;
     state.free += 1;
     Ok(())
+}
+
+/// Snapshot free-frame accounting on BSP.
+pub(crate) fn free_count() -> u64 {
+    let _irq = crate::scheduler::IrqGuard::new();
+    unsafe { (*PMM.0.get()).free }
 }

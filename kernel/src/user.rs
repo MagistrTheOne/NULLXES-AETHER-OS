@@ -84,15 +84,60 @@ pub(crate) fn validate(mapper: &mut Mapper) -> Result<(), &'static str> {
     let start = ptr::addr_of!(aether_user_start);
     let size = offset(ptr::addr_of!(aether_user_end)) as usize;
     if size == 0 || size > 4096 { return Err("user image size"); }
-    mapper.map_user_page(USER_BASE)?;
-    mapper.map_user_page(STACK)?;
-    unsafe { ptr::copy_nonoverlapping(start, USER_BASE as *mut u8, size); }
-    mapper.seal_user_code(USER_BASE)?;
-    debug::write(b"AETHER USER GDT TSS READY\n");
-    debug::write(b"AETHER USER RX RW-NX MAPPINGS READY\n");
-    PHASE.store(1, Ordering::Relaxed);
-    unsafe { aether_enter_user(USER_BASE, TOP); }
-    if PHASE.load(Ordering::Relaxed) != 5 || EXIT_CODE.load(Ordering::Relaxed) != 0 { return Err("incomplete user validation or nonzero exit"); }
+    let frames_before = crate::memory::free_count();
+    let tables_before = mapper.arena_used();
+    let image = unsafe { core::slice::from_raw_parts(start, size) };
+    let mut a = mapper.create_space()?;
+    let mut b = match mapper.create_space() {
+        Ok(space) => space,
+        Err(e) => { mapper.destroy_space(a)?; return Err(e); }
+    };
+    let outcome = (|| -> Result<(), &'static str> {
+        mapper.populate(&mut a, USER_BASE, image, true)?;
+        mapper.populate(&mut b, USER_BASE, image, true)?;
+        mapper.populate(&mut a, STACK, &[], false)?;
+        mapper.populate(&mut b, STACK, &[], false)?;
+        if a.root() == b.root() { return Err("duplicate process CR3"); }
+        debug::write(b"AETHER USER GDT TSS READY\n");
+        debug::write(b"AETHER USER RX RW-NX MAPPINGS READY\n");
+        debug::write(b"AETHER PRIVATE PROCESS ROOTS READY\n");
+        let kernel_root = unsafe { cpu::instructions::read_cr3() };
+        for (space, marker) in [(&a, 0xaaaa_1234u64), (&b, 0xbbbb_5678u64)] {
+            unsafe {
+                space.with_active(|| {
+                    if cpu::instructions::read_cr3() != space.root() { fail(b"wrong CR3"); }
+                    ptr::write_volatile(STACK as *mut u64, marker);
+                })?;
+            }
+            if unsafe { cpu::instructions::read_cr3() } != kernel_root { return Err("CR3 not restored"); }
+        }
+        for (space, marker) in [(&a, 0xaaaa_1234u64), (&b, 0xbbbb_5678u64)] {
+            unsafe {
+                space.with_active(|| {
+                    if ptr::read_volatile(STACK as *const u64) != marker { fail(b"private VA alias or stale TLB"); }
+                    PHASE.store(1, Ordering::Relaxed);
+                    EXIT_CODE.store(u64::MAX, Ordering::Relaxed);
+                    aether_enter_user(USER_BASE, TOP);
+                    if PHASE.load(Ordering::Relaxed) != 5 || EXIT_CODE.load(Ordering::Relaxed) != 0 {
+                        fail(b"private user context exit");
+                    }
+                    if ptr::read_volatile(STACK as *const u64) != marker { fail(b"private data changed"); }
+                })?;
+            }
+        }
+        debug::write(b"AETHER PROCESS CR3 TLB ISOLATION PASS\n");
+        debug::write(b"AETHER TWO PRIVATE RING3 CONTEXTS PASS\n");
+        if crate::memory::vmm::user_access(USER_BASE, 1, false) { return Err("kernel root user mapping leaked"); }
+        Ok(())
+    })();
+    mapper.destroy_space(a)?;
+    mapper.destroy_space(b)?;
+    if crate::memory::free_count() != frames_before || mapper.arena_used() != tables_before {
+        return Err("address space resource leak");
+    }
+    outcome?;
+    debug::write(b"AETHER PROCESS FRAME TABLE RECLAIM PASS\n");
+    debug::write(b"AETHER PROCESS ADDRESS SPACE VALIDATION PASS\n");
     debug::write(b"AETHER SYSCALL ABI VALIDATION PASS\n");
     debug::write(b"AETHER RING3 VALIDATION PASS\n");
     Ok(())

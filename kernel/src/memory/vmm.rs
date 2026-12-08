@@ -1,7 +1,8 @@
 //! STAGE 03.4: bounded x86_64 four-level virtual memory manager.
 //! The STAGE 03.2 loader identity-maps its 384-page page-table arena.
 //! This BSP-only mapper reuses that arena and never reclaims its pages.
-use core::{arch::asm, ptr};
+use core::{arch::asm, ptr, sync::atomic::{AtomicU64, Ordering}};
+static ARENA_ROOT: AtomicU64 = AtomicU64::new(0);
 use crate::{cpu::instructions::read_cr3, memory};
 
 const PAGE: u64 = 4096;
@@ -38,6 +39,7 @@ impl Mapper {
         }
         let mut mapper = Self { root, used: [false; ARENA] };
         unsafe { mapper.mark(root, 4)? };
+        ARENA_ROOT.store(root, Ordering::Relaxed);
         Ok(mapper)
     }
     unsafe fn mark(&mut self, table: u64, level: u8) -> Result<(), &'static str> {
@@ -109,51 +111,6 @@ impl Mapper {
         Ok(value & ADDR)
     }
 
-    // Dedicated user region in an otherwise unused PML4 slot. Never promote
-    // existing supervisor paths. All user leaves are W^X.
-    pub(crate) fn map_user_page(&mut self, va: u64) -> Result<(), &'static str> {
-        if va < crate::user::USER_BASE || va >= crate::user::USER_BASE + 0x20_0000
-            || va & (PAGE - 1) != 0 { return Err("invalid user VA"); }
-        let mut table = self.root;
-        for shift in [39, 30, 21] {
-            let i = slot(va, shift);
-            let mut value = unsafe { Self::read(table, i) };
-            if value & P == 0 {
-                value = self.new_table()? | P | RW | 4;
-                unsafe { Self::write(table, i, value) };
-            } else if value & (HUGE | 4) != 4 { return Err("supervisor path conflict"); }
-            table = value & ADDR;
-            if !self.inside(table) { return Err("foreign user table"); }
-        }
-        let i = slot(va, 12);
-        if unsafe { Self::read(table, i) } & P != 0 { return Err("user VA occupied"); }
-        let pa = memory::allocate_frame().ok_or("user frame exhausted")?;
-        unsafe {
-            Self::write(table, i, pa | P | RW | 4 | NX);
-            asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
-            ptr::write_bytes(va as *mut u8, 0, PAGE as usize);
-        }
-        Ok(())
-    }
-    pub(crate) fn seal_user_code(&mut self, va: u64) -> Result<(), &'static str> {
-        if va != crate::user::USER_BASE { return Err("not user code"); }
-        let mut table = self.root;
-        for shift in [39, 30, 21] {
-            let value = unsafe { Self::read(table, slot(va, shift)) };
-            if value & (P | 4 | HUGE) != P | 4 { return Err("invalid user path"); }
-            table = value & ADDR;
-            if !self.inside(table) { return Err("foreign user table"); }
-        }
-        let i = slot(va, 12);
-        let value = unsafe { Self::read(table, i) };
-        if value & (P | RW | 4 | NX) != P | RW | 4 | NX { return Err("invalid code staging"); }
-        unsafe {
-            Self::write(table, i, (value & ADDR) | P | 4);
-            asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
-        }
-        Ok(())
-    }
-
     pub(crate) fn map_heap(&mut self) -> Result<(), &'static str> {
         for i in 0..HEAP_PAGES {
             let pa = memory::allocate_frame().ok_or("out of physical frames")?;
@@ -177,12 +134,14 @@ pub(crate) fn user_access(address: u64, length: u64, writable: bool) -> bool {
     let base = crate::user::USER_BASE;
     if address < base || end >= base + 0x20_0000 { return false; }
     let root = unsafe { read_cr3() } & ADDR;
+    let arena = ARENA_ROOT.load(Ordering::Relaxed);
+    if arena == 0 { return false; }
     let need = P | 4 | if writable { RW } else { 0 };
     let mut va = address & !(PAGE - 1);
     loop {
         let mut table = root;
         for shift in [39, 30, 21, 12] {
-            if table < root || table >= root + ARENA as u64 * PAGE { return false; }
+            if table < arena || table >= arena + ARENA as u64 * PAGE { return false; }
             let entry = unsafe { Mapper::read(table, slot(va, shift)) };
             if entry & need != need || (shift != 12 && entry & HUGE != 0) { return false; }
             table = entry & ADDR;
@@ -190,4 +149,120 @@ pub(crate) fn user_access(address: u64, length: u64, writable: bool) -> bool {
         if va >= end & !(PAGE - 1) { return true; }
         va += PAGE;
     }
+}
+
+/// An address space owns its private root and three user page tables from
+/// the identity-mapped arena, plus PMM-owned leaf frames. Kernel mappings
+/// are borrowed, never reclaimed by this object. No cloning of ownership.
+pub(crate) struct AddressSpace {
+    root: u64,
+    tables: [u64; 4],
+    kernel_root: u64,
+    leaves: [u64; 512],
+}
+impl AddressSpace {
+    pub(crate) fn root(&self) -> u64 { self.root }
+    fn require_kernel(&self) -> Result<(), &'static str> {
+        if unsafe { read_cr3() } & ADDR != self.kernel_root ||
+            crate::cpu::instructions::read_rflags() & 0x200 != 0 {
+            return Err("address space mutation requires kernel CR3 and IF=0");
+        }
+        Ok(())
+    }
+    /// Execute a synchronous kernel closure under this address space.
+    /// Shared supervisor mappings keep kernel code, stack and arena reachable.
+    /// Caller must not enable interrupts or retain user pointers after return.
+    pub(crate) unsafe fn with_active<R>(&self, f: impl FnOnce() -> R) -> Result<R, &'static str> {
+        self.require_kernel()?;
+        let _restore = RootGuard(self.kernel_root);
+        unsafe { load_root(self.root); }
+        Ok(f())
+    }
+}
+struct RootGuard(u64);
+impl Drop for RootGuard {
+    fn drop(&mut self) { unsafe { load_root(self.0); } }
+}
+unsafe fn load_root(root: u64) {
+    // PCID and global pages are disabled by loader contract.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)); }
+}
+impl Mapper {
+    pub(crate) fn create_space(&mut self) -> Result<AddressSpace, &'static str> {
+        if unsafe { read_cr3() } & ADDR != self.root ||
+            crate::cpu::instructions::read_rflags() & 0x200 != 0 {
+            return Err("create requires kernel root and IF=0");
+        }
+        let user_slot = slot(crate::user::USER_BASE, 39);
+        if unsafe { Self::read(self.root, user_slot) } & P != 0 {
+            return Err("kernel root has user branch");
+        }
+        for i in 0..512 {
+            let entry = unsafe { Self::read(self.root, i) };
+            if entry & (P | 4) == P | 4 { return Err("unexpected shared user branch"); }
+        }
+        let mut tables = [0; 4];
+        for n in 0..4 {
+            match self.new_table() {
+                Ok(pa) => tables[n] = pa,
+                Err(e) => {
+                    for &pa in &tables[..n] { self.release_table(pa); }
+                    return Err(e);
+                }
+            }
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(self.root as *const u64, tables[0] as *mut u64, 512);
+            Self::write(tables[0], user_slot, tables[1] | P | RW | 4);
+            Self::write(tables[1], slot(crate::user::USER_BASE, 30), tables[2] | P | RW | 4);
+            Self::write(tables[2], slot(crate::user::USER_BASE, 21), tables[3] | P | RW | 4);
+        }
+        Ok(AddressSpace { root: tables[0], tables, kernel_root: self.root, leaves: [0; 512] })
+    }
+    fn release_table(&mut self, pa: u64) {
+        let n = ((pa - self.root) / PAGE) as usize;
+        assert!(n > 0 && n < ARENA && self.used[n]);
+        unsafe { ptr::write_bytes(pa as *mut u8, 0, PAGE as usize); }
+        self.used[n] = false;
+    }
+    pub(crate) fn populate(&mut self, space: &mut AddressSpace, va: u64,
+                           data: &[u8], executable: bool) -> Result<(), &'static str> {
+        space.require_kernel()?;
+        if space.kernel_root != self.root || va < crate::user::USER_BASE ||
+            va >= crate::user::USER_BASE + 0x20_0000 || va & (PAGE-1) != 0 ||
+            data.len() > PAGE as usize { return Err("invalid private mapping"); }
+        let i = slot(va, 12);
+        if space.leaves[i] != 0 { return Err("private VA already mapped"); }
+        let pa = memory::allocate_frame().ok_or("private frame exhausted")?;
+        unsafe { Self::write(space.tables[3], i, pa | P | RW | 4 | NX); }
+        space.leaves[i] = pa;
+        // Temporarily activate the new root to zero and populate its leaf.
+        // No users execute until the staging page has been sealed.
+        unsafe {
+            space.with_active(|| {
+                ptr::write_bytes(va as *mut u8, 0, PAGE as usize);
+                ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len());
+                if executable {
+                    Self::write(space.tables[3], i, pa | P | 4);
+                    asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+                }
+            })?;
+        }
+        Ok(())
+    }
+    /// Consume ownership; never free active roots or shared kernel mappings.
+    pub(crate) fn destroy_space(&mut self, space: AddressSpace) -> Result<(), &'static str> {
+        space.require_kernel()?;
+        if space.kernel_root != self.root { return Err("foreign address space"); }
+        // Current CR3 is kernel root, so private translations are flushed.
+        for (i, &pa) in space.leaves.iter().enumerate() {
+            if pa != 0 {
+                unsafe { Self::write(space.tables[3], i, 0); }
+                memory::free_frame(pa)?;
+            }
+        }
+        for &pa in space.tables.iter().rev() { self.release_table(pa); }
+        Ok(())
+    }
+    pub(crate) fn arena_used(&self) -> usize { self.used.iter().filter(|&&v| v).count() }
 }
