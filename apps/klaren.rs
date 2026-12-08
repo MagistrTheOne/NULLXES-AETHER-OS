@@ -25,9 +25,9 @@ const CMAX:usize=64;
 const FILE_MAX:usize=512*1024;
 type R<T>=Result<T,&'static str>;
 fn syscall(n:u64,a:u64,b:u64,c:u64)->i64{
-    let ret:i64;
-    unsafe{asm!("int 0x80",inlateout("rax")n=>ret,in("rdi")a,in("rsi")b,in("rdx")c,options(nostack));}
-    ret
+    let mut ret=n;
+    unsafe{asm!("int 0x80",inout("rax")ret,in("rdi")a,in("rsi")b,in("rdx")c,options(nostack));}
+    ret as i64
 }
 fn checked(n:i64)->R<usize>{if n<0{Err("syscall failed")}else{Ok(n as usize)}}
 struct File(usize);
@@ -36,7 +36,7 @@ impl File{
         Ok(Self(checked(syscall(9,path.as_ptr()as u64,path.len()as u64,flags))?))
     }
     fn read(&self,out:&mut[u8])->R<usize>{
-        checked(syscall(10,self.0 as u64,out.as_mut_ptr()as u64,out.len().min(256)as u64))
+        checked(syscall(10,self.0 as u64,out.as_mut_ptr()as u64,out.len().min(4096)as u64))
     }
     fn exact(&self,mut out:&mut[u8])->R<()>{
         while !out.is_empty(){let n=self.read(out)?;if n==0||n>out.len(){return Err("truncated file");}out=&mut out[n..];}
@@ -213,7 +213,8 @@ fn run(f:&File)->R<()>{
     let model=Model::load()?;let s=model.shape;
     f.write(b"NXW CRC32 OK\nRing3 Q16.16 decoder\n")?;
     number(f,b"dim ",s.d)?;number(f,b"hidden ",s.h)?;number(f,b"layers ",s.layers)?;number(f,b"context ",s.ctx)?;
-    f.write(match model.dtype{1=>b"FP16 weights\n"as &[u8],2=>b"INT8 weights\n",_=>b"INT4 weights\n"})?;
+    let dtype:&[u8]=match model.dtype{1=>b"FP16 weights\n",2=>b"INT8 weights\n",_=>b"INT4 weights\n"};
+    f.write(dtype)?;
     let prompt=File::open(b"/disk/apps/PROMPT.TXT",0)?;
     let mut buf=[0;CMAX];let mut n=0;
     while n<s.ctx-1{let k=prompt.read(&mut buf[n..s.ctx-1])?;if k==0{break;}n+=k;}
