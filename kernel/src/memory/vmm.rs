@@ -183,7 +183,7 @@ struct RootGuard(u64);
 impl Drop for RootGuard {
     fn drop(&mut self) { unsafe { load_root(self.0); } }
 }
-unsafe fn load_root(root: u64) {
+pub(crate) unsafe fn load_root(root: u64) {
     // PCID and global pages are disabled by loader contract.
     unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)); }
 }
@@ -227,7 +227,12 @@ impl Mapper {
     }
     pub(crate) fn populate(&mut self, space: &mut AddressSpace, va: u64,
                            data: &[u8], executable: bool) -> Result<(), &'static str> {
+        self.populate_permissions(space, va, data, !executable, executable)
+    }
+    pub(crate) fn populate_permissions(&mut self, space: &mut AddressSpace, va: u64,
+        data: &[u8], writable: bool, executable: bool) -> Result<(), &'static str> {
         space.require_kernel()?;
+        if writable && executable { return Err("W+X mapping"); }
         if space.kernel_root != self.root || va < crate::user::USER_BASE ||
             va >= crate::user::USER_BASE + 0x20_0000 || va & (PAGE-1) != 0 ||
             data.len() > PAGE as usize { return Err("invalid private mapping"); }
@@ -242,8 +247,8 @@ impl Mapper {
             space.with_active(|| {
                 ptr::write_bytes(va as *mut u8, 0, PAGE as usize);
                 ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len());
-                if executable {
-                    Self::write(space.tables[3], i, pa | P | 4);
+                if !writable {
+                    Self::write(space.tables[3], i, pa | P | 4 | if executable { 0 } else { NX });
                     asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
                 }
             })?;

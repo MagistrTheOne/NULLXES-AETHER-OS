@@ -6,8 +6,8 @@ use crate::{cpu, debug, syscall, memory::vmm::Mapper};
 pub(crate) const USER_BASE: u64 = 0x4000_0000_0000;
 const STACK: u64 = USER_BASE + 0x2000; // unmapped guard page below
 const TOP: u64 = STACK + 4096;
-const USER_CS: u64 = 0x803;
-const USER_SS: u64 = 0x80b;
+pub(crate) const USER_CS: u64 = 0x803;
+pub(crate) const USER_SS: u64 = 0x80b;
 const GDT_ENTRIES: usize = 258;
 #[repr(C, packed)]
 struct Gdtr { limit: u16, base: u64 }
@@ -19,6 +19,13 @@ static mut GDT: [u64; GDT_ENTRIES] = [0; GDT_ENTRIES];
 static mut AETHER_USER_RETURN_RSP: u64 = 0;
 #[unsafe(no_mangle)]
 static mut AETHER_USER_KERNEL_SS: u16 = 0;
+static TSS_BASE: AtomicU64 = AtomicU64::new(0);
+/// Scheduler only: IF=0, supervisor stack mapped in all roots.
+pub(crate) unsafe fn set_rsp0(top: u64) {
+    let tss = TSS_BASE.load(Ordering::Relaxed);
+    assert!(tss != 0 && top & 15 == 0);
+    unsafe { ptr::write_unaligned((tss + 4) as *mut u64, top); }
+}
 static PHASE: AtomicU64 = AtomicU64::new(0);
 static EXIT_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
 #[repr(C)]
@@ -68,6 +75,7 @@ fn descriptors() -> Result<(), &'static str> {
         if (low >> 40) & 0x8f != 0x8b { return Err("invalid busy TSS"); }
         let tss = ((low >> 16) & 0xff_ffff) | ((low >> 32) & 0xff00_0000) | ((high & 0xffff_ffff) << 32);
         if tss == 0 { return Err("null TSS"); }
+        TSS_BASE.store(tss, Ordering::Relaxed);
         let top = ptr::addr_of_mut!(ENTRY_STACK.0).cast::<u8>().add(32768) as u64;
         // TR hidden cache still refers to the same loader-owned TSS.
         // RSP0 is unaligned at byte offset 4; preserve existing IST1/IST2.

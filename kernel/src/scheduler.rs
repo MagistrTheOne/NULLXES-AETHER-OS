@@ -1,30 +1,30 @@
 //! STAGE 04.2: single-BSP, integer-only preemptive kernel scheduler.
 //! All scheduler mutations run with IF=0. No references survive IRET.
 use core::{arch::asm, cell::UnsafeCell, ptr, sync::atomic::{AtomicU64, Ordering}};
-use crate::{context::{self, Frame}, cpu, debug, timer};
+use crate::{context::{self, Frame}, cpu, debug, timer, process, user, memory::vmm};
 
-const MAX: usize = 8;
+pub(crate) const MAX: usize = 8;
 const IDLE: usize = 0;
-const STACK_BYTES: usize = 32 * 1024;
+const STACK_BYTES: usize = 64 * 1024;
 const QUANTUM: u64 = 5;
 const CANARY: u64 = 0xa37e_5afe_cafe_1041;
 type Entry = fn();
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State { Free, Ready, Running, Sleeping, Blocked, Exited }
-struct Task { state: State, frame: usize, entry: Option<Entry>, ticks: u64, slice: u64, preemptions: u64, deadline: u64, wait_key: usize }
+struct Task { state: State, frame: usize, entry: Option<Entry>, ticks: u64, slice: u64, preemptions: u64, deadline: u64, wait_key: usize, root: u64, pid: u64, exit_code: u32, fault: u8 }
 impl Task {
     const fn empty() -> Self {
-        Self { state: State::Free, frame: 0, entry: None, ticks: 0, slice: 0, preemptions: 0, deadline: 0, wait_key: 0 }
+        Self { state: State::Free, frame: 0, entry: None, ticks: 0, slice: 0, preemptions: 0, deadline: 0, wait_key: 0, root: 0, pid: 0, exit_code: 0, fault: 0 }
     }
 }
 #[repr(C, align(4096))]
 struct Stack([u8; STACK_BYTES]);
-struct Core { tasks: [Task; MAX], current: usize, online: bool }
+struct Core { tasks: [Task; MAX], current: usize, online: bool, kernel_root: u64 }
 struct Shared<T>(UnsafeCell<T>);
 // SAFETY: BSP only, scheduler accesses serialized by IF=0.
 unsafe impl<T> Sync for Shared<T> {}
 static CORE: Shared<Core> = Shared(UnsafeCell::new(Core {
-    tasks: [const { Task::empty() }; MAX], current: IDLE, online: false,
+    tasks: [const { Task::empty() }; MAX], current: IDLE, online: false, kernel_root: 0,
 }));
 static STACKS: Shared<[Stack; MAX]> =
     Shared(UnsafeCell::new([const { Stack([0; STACK_BYTES]) }; MAX]));
@@ -85,14 +85,14 @@ fn spawn_at(id: usize, entry: Entry) {
         (*frame).rsp = rsp as u64;
         (*frame).rflags = 0x202;
         (*core).tasks[id] = Task { state: State::Ready, frame: frame as usize,
-            entry: Some(entry), ticks: 0, slice: 0, preemptions: 0, deadline: 0, wait_key: 0 };
+            entry: Some(entry), ticks: 0, slice: 0, preemptions: 0, deadline: 0, wait_key: 0, root: 0, pid: 0, exit_code: 0, fault: 0 };
     }
 }
 pub(crate) fn spawn(entry: Entry) -> Result<usize, &'static str> {
     let _guard = IrqGuard::new();
     let core = CORE.0.get();
     let id = (1..MAX).find(|&i| unsafe {
-        matches!((*core).tasks[i].state, State::Free | State::Exited) && (*core).current != i
+        matches!((*core).tasks[i].state, State::Free | State::Exited) && (*core).tasks[i].pid == 0 && (*core).current != i
     }).ok_or("no free task slots")?;
     spawn_at(id, entry);
     Ok(id)
@@ -227,6 +227,9 @@ fn schedule(frame: *mut Frame, tick: bool) -> *mut Frame {
         (*core).current = next;
         let saved = (*core).tasks[next].frame;
         check(next, saved);
+        let root = if (*core).tasks[next].root == 0 { (*core).kernel_root } else { (*core).tasks[next].root };
+        user::set_rsp0((base(next) + STACK_BYTES) as u64);
+        if cpu::instructions::read_cr3() != root { vmm::load_root(root); }
         saved as *mut Frame
     }
 }
@@ -314,7 +317,9 @@ fn idle() {
             } {
                 debug::write(b"AETHER BLOCKING SYNCHRONIZATION PASS\n");
                 sync_verified = true;
+                process::launch_boot_apps().unwrap_or_else(|e| fail(e.as_bytes()));
             }
+            if sync_verified { process::poll().unwrap_or_else(|e| fail(e.as_bytes())); }
         }
         unsafe { cpu::instructions::hlt() };
     }
@@ -332,6 +337,8 @@ pub(crate) fn run() -> ! {
     if spawn(worker::<0>) != Ok(1) || spawn(worker::<1>) != Ok(2) { fail(b"spawn"); }
     let core = CORE.0.get();
     unsafe {
+        (*core).kernel_root = cpu::instructions::read_cr3();
+        user::set_rsp0((base(IDLE) + STACK_BYTES) as u64);
         (*core).current = IDLE;
         (*core).tasks[IDLE].state = State::Running;
         (*core).online = true;
@@ -339,5 +346,95 @@ pub(crate) fn run() -> ! {
         debug::write(b"AETHER QUANTUM 5 TICKS\n");
         debug::write(b"AETHER IDLE TASK READY\n");
         context::aether_enter_frame((*core).tasks[IDLE].frame as *const Frame)
+    }
+}
+
+
+/// Publish a user context, with ownership retained by the process manager.
+pub(crate) fn spawn_user(pid: u64, root: u64, rip: u64, rsp: u64) -> Result<usize, &'static str> {
+    if cpu::instructions::read_rflags() & 0x200 != 0 || pid == 0 || root == 0 {
+        return Err("invalid user spawn contract");
+    }
+    let core = CORE.0.get();
+    unsafe {
+        if !(*core).online || cpu::instructions::read_cr3() != (*core).kernel_root {
+            return Err("user spawn requires kernel context");
+        }
+        let id = (1..MAX).find(|&i| (*core).tasks[i].pid == 0 &&
+            matches!((*core).tasks[i].state, State::Free | State::Exited) &&
+            (*core).current != i).ok_or("no user process slot")?;
+        let lo = base(id);
+        let top = lo + STACK_BYTES;
+        ptr::write_volatile(lo as *mut u64, CANARY);
+        let frame = (top - core::mem::size_of::<Frame>()) as *mut Frame;
+        ptr::write_bytes(frame, 0, 1);
+        (*frame).rip = rip;
+        (*frame).rsp = rsp;
+        (*frame).cs = user::USER_CS;
+        (*frame).ss = user::USER_SS;
+        (*frame).rflags = 0x202;
+        (*core).tasks[id] = Task {
+            state: State::Ready, frame: frame as usize, entry: None,
+            ticks: 0, slice: 0, preemptions: 0, deadline: 0, wait_key: 0,
+            root, pid, exit_code: 0, fault: 0,
+        };
+        Ok(id)
+    }
+}
+pub(crate) struct ExitInfo { pub pid: u64, pub code: u32, pub fault: u8, pub preemptions: u64 }
+pub(crate) fn exited_user(id: usize) -> Option<ExitInfo> {
+    let core = CORE.0.get();
+    unsafe {
+        let t = &(*core).tasks[id];
+        if t.pid == 0 || t.state != State::Exited || (*core).current == id { return None; }
+        Some(ExitInfo { pid: t.pid, code: t.exit_code, fault: t.fault, preemptions: t.preemptions })
+    }
+}
+pub(crate) fn release_user_slot(id: usize) {
+    if exited_user(id).is_none() { fail(b"reap live process"); }
+    unsafe { (*CORE.0.get()).tasks[id] = Task::empty(); }
+}
+/// Runtime exception and syscall entry, IF=0.
+#[unsafe(no_mangle)]
+extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u64) -> *mut Frame {
+    let core = CORE.0.get();
+    unsafe {
+        let id = (*core).current;
+        if !(*core).online || (*frame).cs & 3 != 3 || (*core).tasks[id].pid == 0 {
+            fail(b"kernel exception or invalid runtime gate");
+        }
+        check(id, frame as usize);
+        if cpu::instructions::read_cr3() != (*core).tasks[id].root { fail(b"wrong process CR3"); }
+        if vector != 128 {
+            (*core).tasks[id].fault = vector as u8 + 1;
+            (*core).tasks[id].exit_code = 128 + vector as u32;
+            (*core).tasks[id].state = State::Exited;
+            return schedule(frame, false);
+        }
+        let number = (*frame).rax;
+        let args = [(*frame).rdi, (*frame).rsi, (*frame).rdx, (*frame).r10, (*frame).r8, (*frame).r9];
+        match number {
+            5 => (*frame).rax = (*core).tasks[id].pid,
+            6 => (*frame).rax = timer::ticks(),
+            7 => { (*frame).rax = 0; return schedule(frame, false); }
+            8 => {
+                if args[0] >= 1u64 << 63 { (*frame).rax = (-22i64) as u64; }
+                else if args[0] != 0 {
+                    (*frame).rax = 0;
+                    (*core).tasks[id].deadline = timer::ticks().wrapping_add(args[0]);
+                    (*core).tasks[id].state = State::Sleeping;
+                    return schedule(frame, false);
+                } else { (*frame).rax = 0; }
+            }
+            _ => match crate::syscall::dispatch(number, args) {
+                crate::syscall::Outcome::Return(value) => (*frame).rax = value,
+                crate::syscall::Outcome::Exit(code) => {
+                    (*core).tasks[id].exit_code = code;
+                    (*core).tasks[id].state = State::Exited;
+                    return schedule(frame, false);
+                }
+            }
+        }
+        frame
     }
 }

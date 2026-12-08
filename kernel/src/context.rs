@@ -97,6 +97,427 @@ aether_enter_frame:
     pop rax
     iretq
 
+.text
+.globl aether_rt_0
+aether_rt_0:
+    push 0
+    push 0
+    jmp .Lruntime_common
+.globl aether_rt_1
+aether_rt_1:
+    push 0
+    push 1
+    jmp .Lruntime_common
+.globl aether_rt_3
+aether_rt_3:
+    push 0
+    push 3
+    jmp .Lruntime_common
+.globl aether_rt_4
+aether_rt_4:
+    push 0
+    push 4
+    jmp .Lruntime_common
+.globl aether_rt_5
+aether_rt_5:
+    push 0
+    push 5
+    jmp .Lruntime_common
+.globl aether_rt_6
+aether_rt_6:
+    push 0
+    push 6
+    jmp .Lruntime_common
+.globl aether_rt_7
+aether_rt_7:
+    push 0
+    push 7
+    jmp .Lruntime_common
+.globl aether_rt_10
+aether_rt_10:
+    push 10
+    jmp .Lruntime_common
+.globl aether_rt_11
+aether_rt_11:
+    push 11
+    jmp .Lruntime_common
+.globl aether_rt_12
+aether_rt_12:
+    push 12
+    jmp .Lruntime_common
+.globl aether_rt_13
+aether_rt_13:
+    push 13
+    jmp .Lruntime_common
+.globl aether_rt_14
+aether_rt_14:
+    push 14
+    jmp .Lruntime_common
+.globl aether_rt_16
+aether_rt_16:
+    push 0
+    push 16
+    jmp .Lruntime_common
+.globl aether_rt_17
+aether_rt_17:
+    push 17
+    jmp .Lruntime_common
+.globl aether_rt_19
+aether_rt_19:
+    push 0
+    push 19
+    jmp .Lruntime_common
+.globl aether_rt_21
+aether_rt_21:
+    push 21
+    jmp .Lruntime_common
+.globl aether_rt_128
+aether_rt_128:
+    push 0
+    push 128
+    jmp .Lruntime_common
+.Lruntime_common:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rsi, [rsp + 120]
+    mov rdx, [rsp + 128]
+    lea rdi, [rsp + 128]
+    lea rcx, [rsp + 112]
+    mov r8d, 15
+.Lruntime_shift:
+    mov rax, [rcx]
+    mov [rdi], rax
+    sub rcx, 8
+    sub rdi, 8
+    dec r8d
+    jnz .Lruntime_shift
+    add rsp, 16
+    mov rdi, rsp
+    and rsp, -16
+    call aether_runtime_trap
+    mov rsp, rax
+    jmp .Lrestore_frame
+.globl aether_irq_1
+aether_irq_1:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 1
+    jmp .Ldevice_common
+.globl aether_irq_2
+aether_irq_2:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 2
+    jmp .Ldevice_common
+.globl aether_irq_3
+aether_irq_3:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 3
+    jmp .Ldevice_common
+.globl aether_irq_4
+aether_irq_4:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 4
+    jmp .Ldevice_common
+.globl aether_irq_5
+aether_irq_5:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 5
+    jmp .Ldevice_common
+.globl aether_irq_6
+aether_irq_6:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 6
+    jmp .Ldevice_common
+.globl aether_irq_7
+aether_irq_7:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 7
+    jmp .Ldevice_common
+.globl aether_irq_8
+aether_irq_8:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 8
+    jmp .Ldevice_common
+.globl aether_irq_9
+aether_irq_9:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 9
+    jmp .Ldevice_common
+.globl aether_irq_10
+aether_irq_10:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 10
+    jmp .Ldevice_common
+.globl aether_irq_11
+aether_irq_11:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 11
+    jmp .Ldevice_common
+.globl aether_irq_12
+aether_irq_12:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 12
+    jmp .Ldevice_common
+.globl aether_irq_13
+aether_irq_13:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 13
+    jmp .Ldevice_common
+.globl aether_irq_14
+aether_irq_14:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 14
+    jmp .Ldevice_common
+.globl aether_irq_15
+aether_irq_15:
+    cld
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov esi, 15
+    jmp .Ldevice_common
+.Ldevice_common:
+    mov rdi, rsp
+    and rsp, -16
+    call aether_device_irq
+    mov rsp, rax
+    jmp .Lrestore_frame
+
 # Busy loop with live register sentinels. No calls, HLT, INT or yield.
 .globl aether_busy_probe
 aether_busy_probe:
