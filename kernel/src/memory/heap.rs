@@ -4,13 +4,14 @@ use core::{alloc::{GlobalAlloc, Layout}, cell::UnsafeCell};
 use super::vmm::{HEAP_START, HEAP_PAGES};
 
 struct Bump(UnsafeCell<usize>);
-// SAFETY: only the bootstrap CPU executes, interrupts remain disabled.
+// SAFETY: only BSP executes; allocator mutation is protected by an IRQ guard.
 unsafe impl Sync for Bump {}
 #[global_allocator]
 static HEAP: Bump = Bump(UnsafeCell::new(0));
 
 unsafe impl GlobalAlloc for Bump {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _irq = crate::scheduler::IrqGuard::new();
         let offset = unsafe { &mut *self.0.get() };
         let current = match (HEAP_START as usize).checked_add(*offset) {
             Some(v) => v, None => return core::ptr::null_mut(),

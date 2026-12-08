@@ -1,7 +1,7 @@
-//! STAGE 04.1: single-BSP, integer-only preemptive kernel scheduler.
+//! STAGE 04.2: single-BSP, integer-only preemptive kernel scheduler.
 //! All scheduler mutations run with IF=0. No references survive IRET.
 use core::{arch::asm, cell::UnsafeCell, ptr, sync::atomic::{AtomicU64, Ordering}};
-use crate::{context::{self, Frame}, cpu, debug};
+use crate::{context::{self, Frame}, cpu, debug, timer};
 
 const MAX: usize = 8;
 const IDLE: usize = 0;
@@ -10,11 +10,11 @@ const QUANTUM: u64 = 5;
 const CANARY: u64 = 0xa37e_5afe_cafe_1041;
 type Entry = fn();
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State { Free, Ready, Running, Exited }
-struct Task { state: State, frame: usize, entry: Option<Entry>, ticks: u64, slice: u64, preemptions: u64 }
+enum State { Free, Ready, Running, Sleeping, Blocked, Exited }
+struct Task { state: State, frame: usize, entry: Option<Entry>, ticks: u64, slice: u64, preemptions: u64, deadline: u64, wait_key: usize }
 impl Task {
     const fn empty() -> Self {
-        Self { state: State::Free, frame: 0, entry: None, ticks: 0, slice: 0, preemptions: 0 }
+        Self { state: State::Free, frame: 0, entry: None, ticks: 0, slice: 0, preemptions: 0, deadline: 0, wait_key: 0 }
     }
 }
 #[repr(C, align(4096))]
@@ -33,9 +33,9 @@ static PREEMPTIONS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 // Nestable interrupt mask guard; restores only IF, not stale arithmetic flags.
 // Must not be held across yield/exit; this is BSP-local, not an SMP lock.
-struct IrqGuard { enabled: bool }
+pub(crate) struct IrqGuard { enabled: bool }
 impl IrqGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let enabled = cpu::instructions::read_rflags() & 0x200 != 0;
         unsafe { cpu::instructions::cli() };
         Self { enabled }
@@ -46,7 +46,7 @@ impl Drop for IrqGuard {
         if self.enabled { unsafe { cpu::instructions::sti() }; }
     }
 }
-fn fail(reason: &[u8]) -> ! {
+pub(crate) fn fail(reason: &[u8]) -> ! {
     unsafe { cpu::instructions::cli() };
     debug::write(b"AETHER PREEMPTION FAILED: ");
     debug::write(reason);
@@ -114,10 +114,75 @@ fn exit() -> ! {
         let id = (*core).current;
         if id == IDLE { fail(b"idle exited"); }
         (*core).tasks[id].state = State::Exited;
-        asm!("int 0x30", options(nostack));
+        asm!("int 0x30");
     }
     fail(b"exited task resumed")
 }
+
+// Wrap-safe deadline comparison. Durations must be less than 2^63 ticks.
+fn due(now: u64, deadline: u64) -> bool { now.wrapping_sub(deadline) < (1u64 << 63) }
+
+fn require_thread() -> usize {
+    let id = unsafe { (*CORE.0.get()).current };
+    if id == IDLE || unsafe { (*CORE.0.get()).tasks[id].state != State::Running } {
+        fail(b"blocking operation outside running thread");
+    }
+    id
+}
+
+pub(crate) fn current_id() -> usize {
+    let _guard = IrqGuard::new();
+    require_thread()
+}
+
+/// Thread-only API. Caller must have IF enabled and hold no IRQ guard.
+pub(crate) fn sleep(ticks: u64) {
+    if ticks == 0 { return; }
+    if ticks >= 1u64 << 63 { fail(b"sleep duration overflow"); }
+    if cpu::instructions::read_rflags() & 0x200 == 0 { fail(b"sleep with IF clear"); }
+    let _guard = IrqGuard::new();
+    let id = require_thread();
+    let core = CORE.0.get();
+    unsafe {
+        (*core).tasks[id].deadline = timer::ticks().wrapping_add(ticks);
+        (*core).tasks[id].state = State::Sleeping;
+        asm!("int 0x30");
+    }
+}
+
+/// Atomic check-and-park support. Only synchronization primitives call this
+/// while owning their local IRQ guard; no references may survive the switch.
+pub(crate) fn park(key: usize) {
+    if key == 0 || cpu::instructions::read_rflags() & 0x200 != 0 {
+        fail(b"invalid park contract");
+    }
+    let id = require_thread();
+    let core = CORE.0.get();
+    unsafe {
+        (*core).tasks[id].wait_key = key;
+        (*core).tasks[id].state = State::Blocked;
+        asm!("int 0x30");
+    }
+}
+
+/// Wake one waiter, scanning from the running slot in round-robin order.
+/// Must be called with IF clear so predicate changes and wake are atomic.
+pub(crate) fn wake_one(key: usize) -> bool {
+    if key == 0 || cpu::instructions::read_rflags() & 0x200 != 0 { fail(b"invalid wake"); }
+    let core = CORE.0.get();
+    unsafe {
+        for offset in 1..=MAX {
+            let id = ((*core).current + offset) % MAX;
+            if (*core).tasks[id].state == State::Blocked && (*core).tasks[id].wait_key == key {
+                (*core).tasks[id].wait_key = 0;
+                (*core).tasks[id].state = State::Ready;
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Called only by IRQ0 with IF=0, after saving all GPRs.
 pub(crate) fn on_tick(frame: *mut Frame) -> *mut Frame { schedule(frame, true) }
 #[unsafe(no_mangle)]
@@ -132,6 +197,12 @@ fn schedule(frame: *mut Frame, tick: bool) -> *mut Frame {
         check(old, frame as usize);
         (*core).tasks[old].frame = frame as usize;
         if tick {
+            let now = timer::ticks();
+            for id in 1..MAX {
+                if (*core).tasks[id].state == State::Sleeping && due(now, (*core).tasks[id].deadline) {
+                    (*core).tasks[id].state = State::Ready;
+                }
+            }
             (*core).tasks[old].ticks += 1;
             (*core).tasks[old].slice += 1;
             if old != IDLE && (*core).tasks[old].slice < QUANTUM { return frame; }
@@ -178,8 +249,53 @@ fn worker<const N: usize>() {
     if N == 0 { debug::write(b"AETHER CPU TASK 0 NO-YIELD PASS\n"); }
     else { debug::write(b"AETHER CPU TASK 1 NO-YIELD PASS\n"); }
 }
+
+static EVENT: crate::sync::Semaphore = crate::sync::Semaphore::new(0, 1);
+static ACK: crate::sync::Semaphore = crate::sync::Semaphore::new(0, 1);
+static LOCK: crate::sync::Mutex<u64> = crate::sync::Mutex::new(0);
+static PHASE: AtomicU64 = AtomicU64::new(0);
+
+fn sync_waiter() {
+    let before = timer::ticks();
+    EVENT.acquire();
+    if timer::ticks().wrapping_sub(before) < 10 { fail(b"early semaphore wake"); }
+    debug::write(b"AETHER SEMAPHORE BLOCK WAKE PASS\n");
+    PHASE.store(1, Ordering::Release);
+    {
+        let mut value = LOCK.lock();
+        if *value != 41 { fail(b"mutex protected value"); }
+        *value += 1;
+    }
+    debug::write(b"AETHER MUTEX CONTENTION PASS\n");
+    if ACK.release().is_err() { fail(b"ack release"); }
+}
+fn sync_signaler() {
+    let before = timer::ticks();
+    {
+        let mut value = LOCK.lock();
+        *value = 41;
+        sleep(12);
+        if timer::ticks().wrapping_sub(before) < 12 { fail(b"early sleep wake"); }
+        debug::write(b"AETHER TIMER SLEEP WAKE PASS\n");
+        if EVENT.release().is_err() { fail(b"event release"); }
+        sleep(10);
+        if PHASE.load(Ordering::Acquire) != 1 { fail(b"waiter did not run"); }
+        // The waiter must be blocked on the held mutex, not spinning.
+        let _irq = IrqGuard::new();
+        if unsafe { (*CORE.0.get()).tasks[1].state != State::Blocked } { fail(b"mutex waiter not blocked"); }
+    }
+    ACK.acquire();
+    if *LOCK.lock() != 42 { fail(b"mutex final value"); }
+    // Overflow must not modify a full semaphore.
+    if EVENT.release().is_err() || EVENT.release().is_ok() { fail(b"semaphore overflow"); }
+    EVENT.acquire();
+    debug::write(b"AETHER SYNCHRONIZATION INTEGRITY PASS\n");
+}
+
 fn idle() {
     let mut verified = false;
+    let mut sync_started = false;
+    let mut sync_verified = false;
     loop {
         {
             let _guard = IrqGuard::new();
@@ -190,6 +306,14 @@ fn idle() {
                 debug::write(b"AETHER PREEMPTIVE TASK EXIT PASS\n");
                 debug::write(b"AETHER PREEMPTIVE MULTITASKING PASS\n");
                 verified = true;
+                if spawn(sync_waiter) != Ok(1) || spawn(sync_signaler) != Ok(2) { fail(b"sync spawn"); }
+                sync_started = true;
+                debug::write(b"AETHER BLOCKING SCHEDULER ONLINE\n");
+            } else if sync_started && !sync_verified && unsafe {
+                (*core).tasks[1].state == State::Exited && (*core).tasks[2].state == State::Exited
+            } {
+                debug::write(b"AETHER BLOCKING SYNCHRONIZATION PASS\n");
+                sync_verified = true;
             }
         }
         unsafe { cpu::instructions::hlt() };

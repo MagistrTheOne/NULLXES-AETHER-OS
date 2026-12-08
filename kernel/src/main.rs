@@ -11,6 +11,7 @@ mod memory;
 mod panic;
 mod runtime;
 mod scheduler;
+mod sync;
 mod timer;
 
 use boot::protocol::AetherBootInfo;
