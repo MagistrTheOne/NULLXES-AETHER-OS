@@ -71,6 +71,7 @@ pub(crate) fn poll() -> Result<(), &'static str> {
         let owned = m.slots[id].take().ok_or("missing process ownership")?;
         if info.pid != owned.pid { return Err("PID ownership mismatch"); }
         let kind = owned.kind;
+        crate::shared::owner_exit(owned.pid)?;
         m.mapper.as_mut().ok_or("mapper absent")?.destroy_space(owned.space)?;
         scheduler::release_user_slot(id);
         match kind {
@@ -152,6 +153,7 @@ pub(crate) fn memory_call(id:usize,op:u64,a:[u64;6])->u64{
     let m=unsafe{&mut *MANAGER.0.get()};
     let Some(p)=m.slots[id].as_mut()else{return (-13i64)as u64;};
     if p.kind!=3||p.pid!=scheduler::user_pid(id){return (-13i64)as u64;}
+    if (36..=40).contains(&op){return crate::shared::call(p.pid,&mut p.space,op,a).unwrap_or_else(|e|e as u64);}
     let result=match op{26=>p.space.mmap(a[0]),27=>p.space.munmap(a[0],a[1]),_=>Err(-38)};
     match result{
         Ok(v)=>{debug::write(if op==26{b"AETHER USER MMAP ONLINE\n"}else{b"AETHER USER MUNMAP ONLINE\n"});v}
