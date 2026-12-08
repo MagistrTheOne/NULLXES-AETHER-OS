@@ -68,7 +68,7 @@ fn sample(bytes:&[u8],index:usize)->i64{
 /// Queue lock is released before arithmetic. Cancellation or slot reuse is
 /// safe because publication compares the immutable, never-reused handle.
 pub(crate) fn run_one(cpu:u8)->bool{
-    if cpu>AP{return false;}
+    if cpu>AP||(cpu==AP&&!ap::worker_available()){return false;}
     let selected=with(|q|{
         for off in 0..q.jobs.len(){
             let slot=(q.cursor+off)%q.jobs.len();
@@ -112,7 +112,7 @@ pub(crate) fn release(slot:usize){
 fn status(slot:usize,pid:u64,handle:u64)->Result<u64,i64>{
     with(|q|{let j=&q.jobs[slot];if !owned(j,pid,handle){Err(-9)}else{Ok(u64::from(j.state))}})
 }
-fn result(slot:usize,pid:u64,handle:u64)->Result<Job,i64>{
+fn fetch_result(slot:usize,pid:u64,handle:u64)->Result<Job,i64>{
     with(|q|{
         let j=&q.jobs[slot];
         if !owned(j,pid,handle){return Err(-9);}
@@ -133,7 +133,7 @@ pub(crate) fn dispatch(slot:usize,op:u64,a:[u64;6])->u64{
                 submit(slot,pid,a[0],a[1],a[2],&data[..bytes])
             }
             33=>{
-                let j=match result(slot,pid,a[0]){
+                let j=match fetch_result(slot,pid,a[0]){
                     Ok(j)=>j,Err(-5)=>{cancel(slot,pid,a[0])?;return Err(-5);}
                     Err(e)=>return Err(e),
                 };
@@ -185,12 +185,23 @@ pub(crate) fn shell_dot(affinity:u64,values:&[i16])->Result<u64,i64>{
     for (i,v) in values.iter().enumerate(){data[i*2..i*2+2].copy_from_slice(&v.to_le_bytes());}
     submit(0,0,u64::from(DOT),affinity,(values.len()/2)as u64,&data[..values.len()*2])
 }
-pub(crate) fn shell_result()->Result<Option<(u64,u8,i64)>,i64>{
+pub(crate) fn shell_matrix(affinity:u64,n:u64,values:&[i16])->Result<u64,i64>{
+    if !(1..=4).contains(&n)||values.len()!=2*(n*n)as usize{return Err(-22);}
+    let mut data=[0u8;64];
+    for (i,v) in values.iter().enumerate(){data[i*2..i*2+2].copy_from_slice(&v.to_le_bytes());}
+    submit(0,0,u64::from(MATMUL),affinity,n,&data[..values.len()*2])
+}
+pub(crate) struct ShellResult{pub handle:u64,pub cpu:u8,pub n:usize,pub values:[i64;16]}
+pub(crate) fn shell_result()->Result<Option<ShellResult>,i64>{
     with(|q|{
         let j=&mut q.jobs[0];
         match j.state{
             FREE=>Ok(None),
-            DONE=>{let v=(j.handle,j.cpu,j.output[0]);*j=Job::EMPTY;Ok(Some(v))}
+            DONE=>{
+                let mut v=ShellResult{handle:j.handle,cpu:j.cpu,n:if j.op==DOT{1}else{j.n},values:[0;16]};
+                let count=v.n*v.n;
+                v.values[..count].copy_from_slice(&j.output[..count]);*j=Job::EMPTY;Ok(Some(v))
+            }
             FAILED=>{*j=Job::EMPTY;Err(-5)}
             _=>Err(-11),
         }
