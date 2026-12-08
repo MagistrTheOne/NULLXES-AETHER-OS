@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn aether_kernel_exception();
     fn aether_kernel_double_fault();
     fn aether_pit_irq0();
+    fn aether_reschedule_irq();
 }
 /// # Safety
 /// CPL0 with valid loader GDT, TSS and IST1/IST2; BSP, IF=0.
@@ -40,7 +41,8 @@ pub(crate) unsafe fn initialize() {
     for (i, gate) in gates.iter_mut().enumerate() {
         *gate = Gate::new(if i == 8 { double } else if i == 32 {
             aether_pit_irq0 as *const () as u64
-        } else { normal }, cs, if i == 8 { 2 } else if i == 32 { 0 } else { 1 });
+        } else if i == 48 { aether_reschedule_irq as *const () as u64
+        } else { normal }, cs, if i == 8 { 2 } else if i == 32 || i == 48 { 0 } else { 1 });
     }
     let descriptor = Idtr {
         limit: (size_of::<[Gate; 256]>() - 1) as u16,

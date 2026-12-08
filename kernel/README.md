@@ -206,3 +206,9 @@ Build and QEMU runtime verification must be performed locally.
 ## STAGE 04.0: stackful cooperative kernel threads
 
 Eight reusable static 32 KiB stack slots, round-robin dispatcher, explicit yield and exit, SysV nonvolatile integer register and RSP switching. All switches occur with IF clear; thread bodies run with IRQ0 enabled. Stack canaries and saved RSP bounds are checked. Two threads validate stack addresses, stack locals, six nonvolatile registers and IF restoration over 100 yields each; exit and slot reuse are checked. No SIMD/FPU context, guard pages, preemption, SMP, user address spaces or blocking primitives. The integer-only x86_64-unknown-none target is required. Local compilation and QEMU verification pending.
+
+## STAGE 04.1: preemptive kernel scheduling
+
+IRQ0 and internal DPL0 vector 0x30 share a 160-byte long-mode interrupt frame (15 GPRs, RIP, CS, RFLAGS, RSP, SS). The IRQ handler returns the selected task frame to assembly for IRETQ. Five PIT ticks per quantum (~50 ms), round robin, dedicated idle stack, reusable static slots, canaries and frame bounds. IF-masking serializes scheduler mutations on BSP; no SMP lock. Two tasks exchange progress through atomics and busy-wait in assembly without yield, checking live register sentinels and stack locals. Both must have been timer-preempted and exited before idle reports success. Software interrupt 0x30 is internal exit scheduling, not a user syscall. No SIMD/FPU, user mode, guard pages, blocking/wakeup or SMP. Local build and QEMU validation required.
+
+Expected: AETHER PREEMPTIVE SCHEDULER ONLINE; AETHER QUANTUM 5 TICKS; AETHER IDLE TASK READY; AETHER CPU TASK 0 NO-YIELD PASS; AETHER CPU TASK 1 NO-YIELD PASS; AETHER PREEMPTIVE TASK EXIT PASS; AETHER PREEMPTIVE MULTITASKING PASS.
