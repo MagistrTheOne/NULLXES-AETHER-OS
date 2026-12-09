@@ -49,7 +49,7 @@ fn create(pid:u64,space:&mut AddressSpace,mapper:&mut Mapper,out:u64,bytes:u64)-
     if s.next>=i64::MAX as u64{return Err(-75);}
     let mut frames=[0;PAGES];
     for i in 0..n{
-        let Some(pa)=memory::allocate_frame()else{
+        let Some(pa)=memory::allocate_user_frame()else{
             for &p in &frames[..i]{memory::free_frame(p).expect("shared allocation rollback");}
             return Err(-12);
         };

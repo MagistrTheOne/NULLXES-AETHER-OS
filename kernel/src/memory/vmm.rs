@@ -327,7 +327,7 @@ impl Mapper {
             data.len() > PAGE as usize { return Err("invalid private mapping"); }
         let i = slot(va, 12);
         if space.entry(i)&P!=0 { return Err("private VA already mapped"); }
-        let pa = memory::allocate_frame().ok_or("private frame exhausted")?;
+        let pa = memory::allocate_user_frame().ok_or("private frame exhausted")?;
         unsafe { Self::write(space.tables[3], i, pa | P | RW | 4 | NX); }
         // Temporarily activate the new root to zero and populate its leaf.
         // No users execute until the staging page has been sealed.
@@ -462,7 +462,7 @@ impl AddressSpace{
         if self.count(DYNAMIC|FILE_MAP)+n>MAX_ANON{return Err(-12);}
         let first=self.find_run(n).ok_or(-12i64)?;self.ensure_range(mapper,first,n)?;
         for i in first..first+n{
-            let Some(pa)=memory::allocate_frame()else{
+            let Some(pa)=memory::allocate_user_frame()else{
                 self.release_dynamic(first,i-first);self.reclaim_empty(mapper,first,n);return Err(-12);
             };
             self.set_entry(i,pa|P|RW|4|NX|DYNAMIC);Self::invalidate(i);
@@ -484,7 +484,7 @@ impl AddressSpace{
             if !matches!(crate::diskfs::read_at(file,(offset+delta)as usize,&mut buf[..len]),Ok(got) if got==len){
                 self.release_dynamic(first,i-first);self.reclaim_empty(mapper,first,n);return Err(-5);
             }
-            let Some(pa)=memory::allocate_frame()else{
+            let Some(pa)=memory::allocate_user_frame()else{
                 self.release_dynamic(first,i-first);self.reclaim_empty(mapper,first,n);return Err(-12);
             };
             let va=Self::va(i);self.set_entry(i,pa|P|RW|4|NX|FILE_MAP);Self::invalidate(i);

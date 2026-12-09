@@ -15,7 +15,7 @@ const PAGE_SIZE: u64 = 4096;
 const MAX_PHYSICAL: u64 = 16 * 1024 * 1024 * 1024;
 const FRAME_COUNT: usize = (MAX_PHYSICAL / PAGE_SIZE) as usize;
 const BITMAP_WORDS: usize = FRAME_COUNT / 64;
-const DMA32_FRAMES:usize=4*1024*1024*1024u64 as usize / PAGE_SIZE as usize;
+const DMA32_FRAMES:usize=(0x1_0000_0000u64/PAGE_SIZE)as usize;
 const MAX_MAP_BYTES: usize = 256 * 1024;
 const MAX_DESCRIPTORS: usize = 16_384;
 const UEFI_CONVENTIONAL: u32 = 7;
@@ -226,20 +226,23 @@ pub(crate) unsafe fn initialize(info: &AetherBootInfo) -> Result<(), &'static st
 
 /// Return one physical 4 KiB frame, or None if unavailable.
 /// This is a physical address, NOT a dereferenceable pointer.
-#[allow(dead_code)]
 pub(crate) fn allocate_frame() -> Option<u64> {
-    let _lock = PMM_LOCK.lock();
-    // SAFETY: early single-CPU initialization; no interrupts or concurrent access.
-    let state = unsafe { &mut *PMM.0.get() };
-    if !state.initialized {
-        return None;
-    }
-    if state.free==0{return None;}
-    // Scan bitmap words rather than every physical hole. Keep allocation
-    // addresses physical, never dereference an un-mapped high frame.
-    let start=state.next/64;
-    for offset in 0..BITMAP_WORDS{
-        let i=(start+offset)%BITMAP_WORDS;
+    let _lock=PMM_LOCK.lock();
+    let state=unsafe{&mut*PMM.0.get()};
+    if !state.initialized||state.free==0{return None;}
+    allocate_zone(state,0,DMA32_FRAMES/64).or_else(||allocate_zone(state,DMA32_FRAMES/64,BITMAP_WORDS))
+}
+/// Private and shared user pages can reside above the DMA32 aperture.
+/// Their physical addresses are never dereferenced without a mapping.
+pub(crate) fn allocate_user_frame()->Option<u64>{
+    let _lock=PMM_LOCK.lock();let state=unsafe{&mut*PMM.0.get()};
+    if !state.initialized||state.free==0{return None;}
+    allocate_zone(state,DMA32_FRAMES/64,BITMAP_WORDS).or_else(||allocate_zone(state,0,DMA32_FRAMES/64))
+}
+fn allocate_zone(state:&mut FrameState,first:usize,end:usize)->Option<u64>{
+    let start=if (first..end).contains(&(state.next/64)){state.next/64}else{first};
+    for off in 0..end-first{
+        let i=first+(start-first+off)%(end-first);
         let mut available=state.eligible[i]&!state.allocated[i];
         if i==0{available&=!1;}
         if available==0{continue;}
