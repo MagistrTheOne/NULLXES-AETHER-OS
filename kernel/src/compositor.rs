@@ -864,7 +864,7 @@ pub(crate) fn poll(){
                 else if crate::gui::input_key(k){}
                 else if let Some(i)=active(s){
                     if s.windows[i].kind==2{
-                        if k==0x1c{execute(s);add(d.bounds());}
+                        if k==0x1c{execute(s);if !s.windows[i].visible{add(d.bounds());}else{for w in &s.windows{if w.visible&&(w.kind==1||w.kind==2){add(w.r);}}}}
                         else if k==1{clear_input(s);s.selected_line=None;s.scroll=0;}
                         else if k==0x0e{
                             if s.select_input{clear_input(s);}else if s.caret>0{
