@@ -47,6 +47,7 @@ klr_dot_avx2:
     ret
 "#);
 unsafe extern "C"{fn klr_dot_avx2(a:*const i32,b:*const i32,n:usize)->i64;}
+#[allow(unused_unsafe)]
 pub(crate) fn avx2_available()->bool{
     let max=unsafe{__cpuid(0)}.eax;
     if max<7{return false;}
@@ -146,7 +147,21 @@ impl Gpu{
                 for q in 0..parts{
                     let off=(i*parts+q)*RECORD+32;
                     let bits=u32::from_le_bytes(wire[off..off+4].try_into().unwrap());
-                    sum+=bits_q(bits)?;
+                    let got=bits_q(bits)?;
+                    // Compare every partial dot against the Q32.32 integer
+                    // reference. Conservative FP32 rounding bound; never
+                    // return the CPU reference as the GPU result.
+                    let p=first+i;let row=p/n;let col=p%n;
+                    let mut raw=0i64;let mut absolute=0i64;
+                    for lane in 0..4{
+                        let j=q*4+lane;
+                        if j<k{
+                            let v=i64::from(a[row*k+j])*i64::from(b[j*n+col]);
+                            raw+=v;absolute+=v.abs();
+                        }
+                    }
+                    if (got-(raw>>16)).abs()>8+(absolute>>34){return Err("GPU dot numeric mismatch");}
+                    sum+=got;
                 }
                 out[first+i]=clip(sum);
             }
