@@ -270,7 +270,7 @@ impl Gpu{
             if j.state!=QUEUED{continue;}
             self.tensor.cursor=(i+1)%SLOTS;
             self.tensor.buffers[i].job.state=RUNNING;
-            let result=if matches!(j.op,resident::Q8|resident::Q4){self.resident_execute(i,j.op)}else if matches!(j.op,F_BATCH_ADD|F_BATCH_DOT){self.tensor_execute_batch(i,j.records,j.op)}else{self.tensor_execute(i,j.op)};
+            let result=if j.op==resident::ATTN{self.attention_execute(i)}else if matches!(j.op,resident::Q8|resident::Q4){self.resident_execute(i,j.op)}else if matches!(j.op,F_BATCH_ADD|F_BATCH_DOT){self.tensor_execute_batch(i,j.records,j.op)}else{self.tensor_execute(i,j.op)};
             let b=&mut self.tensor.buffers[i];
             match result{
                 Ok((v,exact))=>{
@@ -342,6 +342,7 @@ pub(crate) fn tensor_dispatch(slot:usize,op:u64,a:[u64;6])->u64{
             63=>{g.tensor_owned(slot,pid,a[0])?;g.resident_open(slot)}
             64=>{g.tensor_owned(slot,pid,a[0])?;g.resident_write(slot,a[1],a[2],a[3])}
             65=>{g.tensor_owned(slot,pid,a[0])?;g.resident_submit(slot,a[1],a[2],a[3],a[4])}
+            66=>{g.tensor_owned(slot,pid,a[0])?;g.attention_submit(slot,a[1],a[2],a[3])}
             59=>{
                 let b=g.tensor_owned(slot,pid,a[0])?;
                 if b.job.state==QUEUED||b.job.state==RUNNING{return Err(-16);}
