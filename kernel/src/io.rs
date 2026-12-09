@@ -391,6 +391,7 @@ pub(crate) fn desktop_list(mount: usize, out: &mut [DesktopEntry;16]) -> usize {
 }
 /// Desktop may read RAMFS only; never consume a pipe or execute an image.
 pub(crate) fn desktop_read(path:&[u8],out:&mut [u8])->Option<usize>{
+    if path.starts_with(b"/data/"){return crate::datafs::read_file(path,out).ok();}
     if path.starts_with(b"/disk/"){return crate::diskfs::read_at(crate::diskfs::lookup(path).ok()?,0,out).ok();}
     let _irq=scheduler::IrqGuard::new();
     let (mount,name)=resolve(path)?;
@@ -477,6 +478,7 @@ pub(crate) fn desktop_mutate(op:u64,path:&[u8],dest:&[u8],mode:u64)->Result<(),i
 }
 pub(crate) fn list_path(path:&[u8],out:&mut[DesktopEntry;16])->Result<usize,&'static str>{
     *out=[DesktopEntry::EMPTY;16];
+    if path==b"/data"||path==b"/data/"{return crate::datafs::list(out);}
     if path==b"/disk"||path.starts_with(b"/disk/"){
         let mut entries=[crate::diskfs::Entry::EMPTY;16];let n=crate::diskfs::list(path,&mut entries)?;
         for (dst,e) in out.iter_mut().zip(&entries[..n]){
@@ -536,6 +538,7 @@ impl State{
     }
 }
 pub(crate) fn desktop_write(path:&[u8],data:&[u8])->Result<(),i64>{
+    if path.starts_with(b"/data/"){return crate::datafs::create(path,data).map_err(|_|-5i64);}
     let _g=scheduler::IrqGuard::new();
     let (m,name)=resolve(path).ok_or(EINVAL)?;
     if m!=Mount::Tmp{return Err(EROFS);}

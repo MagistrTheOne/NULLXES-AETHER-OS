@@ -26,6 +26,7 @@ mod pci;
 mod storage;
 mod diskfs;
 mod nvme;
+mod datafs;
 mod gui;
 mod elf;
 mod process;
@@ -122,6 +123,7 @@ pub unsafe extern "sysv64" fn aether_kernel_entry(boot_info: *const AetherBootIn
     storage::initialize(&mut mapper);
     diskfs::initialize();
     nvme::initialize(&mut mapper);
+    datafs::initialize();
     gui::initialize();
     net::initialize(&mut mapper);
     gpu::initialize(&mut mapper);
