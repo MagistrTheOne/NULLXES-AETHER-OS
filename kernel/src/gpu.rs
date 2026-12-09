@@ -17,8 +17,9 @@ const QUEUE:usize=8;
 const AVAIL:usize=128;
 const USED:usize=256;
 const REQ:usize=512;
-const RESP:usize=1024;
-const RESP_CAP:usize=PAGE-RESP;
+const CTRL_BYTES:usize=2*PAGE;
+const RESP:usize=PAGE;
+const RESP_CAP:usize=CTRL_BYTES-RESP;
 const DISPLAY_BYTES:usize=408;
 const CAPSET_LIMIT:usize=16;
 const VIRGL:u32=1;
@@ -42,10 +43,10 @@ const OK_DISPLAY:u32=0x1101;
 const RESOURCE:u32=1;
 
 #[repr(C,align(4096))]
-struct Control([u8;PAGE]);
+struct Control([u8;CTRL_BYTES]);
 #[repr(C,align(4096))]
 struct Backing([u8;ALLOC_BYTES]);
-static mut CONTROL:Control=Control([0;PAGE]);
+static mut CONTROL:Control=Control([0;CTRL_BYTES]);
 static mut BACKING:Backing=Backing([0;ALLOC_BYTES]);
 #[repr(C,align(4096))]
 struct Staging([u8;STAGING_BYTES]);
@@ -240,11 +241,12 @@ fn attach(mapper:&mut Mapper,dev:Device)->Result<Gpu,&'static str>{
     let noff=u64::from(read16(p,30))*u64::from(notify.multiplier);
     let doorbell=map_cap(mapper,dev,notify,NOTIFY_WINDOW,noff,2)?;
     if doorbell&1!=0{return Err("unaligned virtio notify");}
-    let dma=dma_span(mapper,ctrl(),PAGE)?;
+    let dma=dma_span(mapper,ctrl(),CTRL_BYTES)?;
     let pixels=dma_span(mapper,backing(),ALLOC_BYTES)?;
     let stage_pa=dma_span(mapper,staging(),STAGING_BYTES)?;
     let tensor_pa=dma_span(mapper,tensor::backing_ptr(),tensor::BACKING_BYTES)?;
-    unsafe{ptr::write_bytes(ctrl(),0,PAGE);ptr::write_bytes(backing(),0,ALLOC_BYTES);}
+    let weight_pa=dma_span(mapper,tensor::weight_ptr(),tensor::WEIGHT_BYTES)?;
+    unsafe{ptr::write_bytes(ctrl(),0,CTRL_BYTES);ptr::write_bytes(backing(),0,ALLOC_BYTES);}
     write16(ctrl(),AVAIL,1); // suppress used notifications (polling)
     write16(p,24,QUEUE as u16);write16(p,26,0xffff);
     // 64-bit common-config addresses expressed as two 32-bit MMIO writes.
@@ -253,7 +255,7 @@ fn attach(mapper:&mut Mapper,dev:Device)->Result<Gpu,&'static str>{
     }
     fence(Ordering::SeqCst);write16(p,28,1);
     write8(p,20,ACK|DRIVER|FEATURES_OK|DRIVER_OK);
-    let mut gpu=Gpu{tensor:tensor::Engine::new(tensor_pa),compute_verified:false,common:c,notify:doorbell,dma,stage_pa,offered,negotiated,capsets,known:0,sets:[Capset::EMPTY;CAPSET_LIMIT],contexts:[Context::EMPTY;crate::scheduler::MAX],avail:0,used:0,fence_id:0,width:0,height:0,scanout:0,online:true,first:true,next:1,resources:[Resource::EMPTY;crate::scheduler::MAX]};
+    let mut gpu=Gpu{tensor:tensor::Engine::new(tensor_pa,weight_pa),compute_verified:false,common:c,notify:doorbell,dma,stage_pa,offered,negotiated,capsets,known:0,sets:[Capset::EMPTY;CAPSET_LIMIT],contexts:[Context::EMPTY;crate::scheduler::MAX],avail:0,used:0,fence_id:0,width:0,height:0,scanout:0,online:true,first:true,next:1,resources:[Resource::EMPTY;crate::scheduler::MAX]};
     if let Err(e)=gpu.prepare(pixels){gpu.quarantine();return Err(e);}
     if gpu.negotiated&VIRGL!=0{
         if let Err(e)=gpu.enumerate_capsets(){gpu.quarantine();return Err(e);}
@@ -564,9 +566,9 @@ impl RendererCaps{
         let _=writeln!(l,"AETHER VIRGL COMPUTE FIELDS {} BARRIER {} SHADER {} ELIGIBLE {}",self.full_compute_fields,self.flags&CAP_BARRIER!=0,self.flags&CAP_COMPUTE!=0,self.compute);
     }
 }
-struct Encoder{bytes:[u8;480],len:usize}
+struct Encoder{bytes:[u8;2048],len:usize}
 impl Encoder{
-    fn new()->Self{Self{bytes:[0;480],len:0}}
+    fn new()->Self{Self{bytes:[0;2048],len:0}}
     fn word(&mut self,v:u32)->Result<(),i64>{
         if self.len+4>self.bytes.len(){return Err(-90);}
         put32(&mut self.bytes,self.len,v);self.len+=4;Ok(())
@@ -669,7 +671,7 @@ impl Gpu{
     }
     fn scratch_submit(&mut self,encoder:&Encoder)->Result<(),i64>{
         if encoder.len==0||encoder.len%4!=0{return Err(-22);}
-        let mut body=[0u8;488];put32(&mut body,0,encoder.len as u32);
+        let mut body=[0u8;2056];put32(&mut body,0,encoder.len as u32);
         body[8..8+encoder.len].copy_from_slice(&encoder.bytes[..encoder.len]);
         self.exchange(0x0207,SCRATCH_CTX,&body[..8+encoder.len],OK_NODATA,24).map_err(|_|-5i64)?;
         Ok(())
