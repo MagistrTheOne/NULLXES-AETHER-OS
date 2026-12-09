@@ -4,26 +4,32 @@ use core::{cell::UnsafeCell,fmt::{self,Write}};
 use crate::{debug,graphics::{self,Display,Rect},input::Event,io::DesktopEntry};
 const GOLD:u32=0xd4af37;const LIGHT:u32=0xf5d78c;const TEXT:u32=0xd9dde4;const MUTED:u32=0xa0a0a6;
 const BG:u32=0x0b0b0d;
+const LINE_CAP:usize=256;
+const CMD_CAP:usize=192;
+const SCROLLBACK:usize=128;
+const HISTORY:usize=32;
 const EMPTY:Rect=Rect{x:0,y:0,w:0,h:0};
 const MOUNTS:[&[u8];5]=[b"/",b"/bin",b"/tmp",b"/ipc",b"/disk"];
 #[derive(Clone,Copy)]
 struct Window{r:Rect,restore:Rect,kind:u8,visible:bool,maximized:bool}
 const fn window(kind:u8)->Window{Window{r:EMPTY,restore:EMPTY,kind,visible:true,maximized:false}}
 #[derive(Clone,Copy)]
-struct Line{bytes:[u8;96],len:usize}
+struct Line{bytes:[u8;LINE_CAP],len:usize}
 impl Line{
-    const EMPTY:Self=Self{bytes:[0;96],len:0};
-    fn from(b:&[u8])->Self{let mut a=Self::EMPTY;let n=b.len().min(96);for (i,&v) in b[..n].iter().enumerate(){a.bytes[i]=if (32..=126).contains(&v){v}else{b'.'};}a.len=n;a}
+    const EMPTY:Self=Self{bytes:[0;LINE_CAP],len:0};
+    fn from(b:&[u8])->Self{let mut a=Self::EMPTY;let n=b.len().min(LINE_CAP);for (i,&v) in b[..n].iter().enumerate(){a.bytes[i]=if (32..=126).contains(&v){v}else{b'.'};}a.len=n;a}
     fn bytes(&self)->&[u8]{&self.bytes[..self.len]}
 }
 impl Write for Line{
-    fn write_str(&mut self,s:&str)->fmt::Result{let n=s.len().min(96-self.len);self.bytes[self.len..self.len+n].copy_from_slice(&s.as_bytes()[..n]);self.len+=n;Ok(())}
+    fn write_str(&mut self,s:&str)->fmt::Result{let n=s.len().min(LINE_CAP-self.len);self.bytes[self.len..self.len+n].copy_from_slice(&s.as_bytes()[..n]);self.len+=n;Ok(())}
 }
 struct Scene{
     windows:[Window;3],x:i32,y:i32,buttons:u8,drag:bool,online:bool,first_input:bool,
     net:crate::net::Status,net_open:bool,wifi:[u8;32],wifi_len:usize,
     mount:usize,cwd:[u8;64],cwd_len:usize,gui_gen:u64,entries:[DesktopEntry;16],count:usize,selected:usize,preview:Line,
-    lines:[Line;12],line_count:usize,command:[u8;96],command_len:usize,
+    lines:[Line;SCROLLBACK],line_count:usize,command:[u8;CMD_CAP],command_len:usize,
+    caret:usize,select_input:bool,selected_line:Option<usize>,scroll:usize,font:i32,
+    history:[Line;HISTORY],history_len:usize,history_pos:usize,draft:Line,shell_cwd:[u8;64],shell_cwd_len:usize,
     clipboard:crate::clipboard::Clipboard,
     last_refresh:u64,free:u64,ticks:u64,
 }
@@ -32,7 +38,10 @@ static SCENE:Global=Global(UnsafeCell::new(Scene{
     windows:[window(0),window(1),window(2)],x:0,y:0,buttons:0,drag:false,online:false,first_input:false,
     net:crate::net::Status{level:0,dns_failed:false},net_open:false,wifi:[0;32],wifi_len:0,
     mount:0,cwd:[0;64],cwd_len:0,gui_gen:0,entries:[DesktopEntry::EMPTY;16],count:0,selected:usize::MAX,preview:Line::EMPTY,
-    lines:[Line::EMPTY;12],line_count:0,command:[0;96],command_len:0,last_refresh:0,free:0,ticks:0,
+    lines:[Line::EMPTY;SCROLLBACK],line_count:0,command:[0;CMD_CAP],command_len:0,
+    caret:0,select_input:false,selected_line:None,scroll:0,font:2,
+    history:[Line::EMPTY;HISTORY],history_len:0,history_pos:0,draft:Line::EMPTY,shell_cwd:[0;64],shell_cwd_len:0,
+    last_refresh:0,free:0,ticks:0,
     clipboard:crate::clipboard::Clipboard::new(),
 }));
 fn rect(x:i32,y:i32,w:i32,h:i32)->Rect{Rect{x,y,w,h}}
@@ -115,7 +124,7 @@ fn file_row(r:Rect,i:usize)->Rect{rect(r.x+12,r.y+92+i as i32*34,r.w-24,30)}
 fn shown_rows(r:Rect)->usize{((r.h-158).max(0)/34)as usize}
 fn active(s:&Scene)->Option<usize>{s.windows.iter().rposition(|w|w.visible)}
 fn push(s:&mut Scene,l:Line){
-    if s.line_count==s.lines.len(){s.lines.rotate_left(1);s.line_count-=1;}
+    if s.line_count==s.lines.len(){s.lines.rotate_left(1);s.line_count-=1;s.selected_line=s.selected_line.and_then(|i|i.checked_sub(1));}
     s.lines[s.line_count]=l;s.line_count+=1;
 }
 fn say(s:&mut Scene,b:&[u8]){push(s,Line::from(b));}
@@ -154,25 +163,176 @@ fn preview(s:&mut Scene,i:usize){
         None=>s.preview=Line::from(b"Read unavailable"),
     }
 }
+
+fn clear_output(s:&mut Scene){s.lines.fill(Line::EMPTY);s.line_count=0;s.scroll=0;s.selected_line=None;}
+fn clear_input(s:&mut Scene){s.command_len=0;s.caret=0;s.select_input=false;}
+fn insert_input(s:&mut Scene,data:&[u8])->bool{
+    let base=if s.select_input{0}else{s.command_len};
+    if data.len()>CMD_CAP-base{return false;}
+    if s.select_input{clear_input(s);}
+    s.command.copy_within(s.caret..s.command_len,s.caret+data.len());
+    s.command[s.caret..s.caret+data.len()].copy_from_slice(data);
+    s.caret+=data.len();s.command_len+=data.len();
+    s.scroll=0;s.selected_line=None;true
+}
 fn append_clip(s:&mut Scene,v:crate::clipboard::Text){
-    if v.len>s.command.len()-s.command_len{say(s,b"Clipboard does not fit command buffer");return;}
-    let n=v.len;
-    s.command[s.command_len..s.command_len+n].copy_from_slice(&v.bytes[..n]);
-    s.command_len+=n;
-    if n!=0{debug::write(b"AETHER TERMINAL CLIPBOARD PASTE\n");}
+    if v.len==0{return;}
+    if !insert_input(s,&v.bytes[..v.len]){say(s,b"Clipboard does not fit command buffer");return;}
+    debug::write(b"AETHER TERMINAL CLIPBOARD PASTE\n");
+}
+fn set_command(s:&mut Scene,line:Line){
+    let n=line.len.min(CMD_CAP);s.command[..n].copy_from_slice(&line.bytes[..n]);
+    s.command_len=n;s.caret=n;s.select_input=false;s.scroll=0;s.selected_line=None;
+}
+fn remember(s:&mut Scene,line:Line){
+    if line.len!=0&&(s.history_len==0||s.history[s.history_len-1].bytes()!=line.bytes()){
+        if s.history_len==HISTORY{s.history.rotate_left(1);s.history_len-=1;}
+        s.history[s.history_len]=line;s.history_len+=1;
+    }
+    s.history_pos=s.history_len;s.draft=Line::EMPTY;
+}
+fn recall(s:&mut Scene,older:bool){
+    if older{
+        if s.history_pos==0{return;}
+        if s.history_pos==s.history_len{s.draft=Line::from(&s.command[..s.command_len]);}
+        s.history_pos-=1;let l=s.history[s.history_pos];set_command(s,l);
+    }else if s.history_pos<s.history_len{
+        s.history_pos+=1;let l=if s.history_pos==s.history_len{s.draft}else{s.history[s.history_pos]};set_command(s,l);
+    }
+}
+fn term_cols(s:&Scene,r:Rect)->usize{((r.w-36).max(6*s.font)/(6*s.font))as usize}
+fn term_rows(s:&Scene,r:Rect)->usize{((r.h-110).max(0)/(10*s.font))as usize}
+fn line_rows(l:&Line,cols:usize)->usize{l.len.max(1).div_ceil(cols)}
+fn term_total(s:&Scene,cols:usize)->usize{s.lines[..s.line_count].iter().map(|l|line_rows(l,cols)).sum()}
+fn term_first(s:&Scene,r:Rect)->usize{
+    let total=term_total(s,term_cols(s,r));let rows=term_rows(s,r);
+    total.saturating_sub(rows).saturating_sub(s.scroll)
+}
+fn selected_at(s:&Scene,r:Rect,y:i32)->Option<usize>{
+    if y<r.y+60||y>=r.y+60+term_rows(s,r)as i32*10*s.font{return None;}
+    let mut row=term_first(s,r)+(y-r.y-60)as usize/(10*s.font)as usize;
+    let cols=term_cols(s,r);
+    for (i,l) in s.lines[..s.line_count].iter().enumerate(){
+        let n=line_rows(l,cols);if row<n{return Some(i);}row-=n;
+    }None
+}
+fn edit_key(s:&mut Scene,r:Rect,k:u8){
+    match k{
+        0x48=>recall(s,true),0x50=>recall(s,false),
+        0x4b=>{s.select_input=false;s.caret=s.caret.saturating_sub(1);}
+        0x4d=>{s.select_input=false;s.caret=(s.caret+1).min(s.command_len);}
+        0x47=>{s.select_input=false;s.caret=0;}
+        0x4f=>{s.select_input=false;s.caret=s.command_len;}
+        0x53=>{if s.select_input{clear_input(s);}else if s.caret<s.command_len{
+            s.command.copy_within(s.caret+1..s.command_len,s.caret);s.command_len-=1;
+        }}
+        0x49=>{let max=term_total(s,term_cols(s,r)).saturating_sub(term_rows(s,r));s.scroll=(s.scroll+term_rows(s,r).max(1)).min(max);}
+        0x51=>{s.scroll=s.scroll.saturating_sub(term_rows(s,r).max(1));}
+        _=>{}
+    }
+}
+fn copy_output(s:&mut Scene){
+    let mut b=[0u8;crate::clipboard::COPY_CAP];let mut first=s.line_count;let mut size=0;
+    while first>0{
+        let n=s.lines[first-1].len+1;
+        if size+n>b.len(){break;}first-=1;size+=n;
+    }
+    let mut n=0;
+    for l in &s.lines[first..s.line_count]{
+        b[n..n+l.len].copy_from_slice(l.bytes());n+=l.len;b[n]=b'\n';n+=1;
+    }
+    if n==0{say(s,b"No terminal output");return;}
+    let ok=s.clipboard.copy(&b[..n]);
+    say(s,if ok{b"Output queued to Windows clipboard"}else{b"Clipboard bridge unavailable / busy"});
+    if ok{debug::write(b"AETHER TERMINAL TRANSCRIPT COPY QUEUED\n");}
+}
+fn copy_selected(s:&mut Scene){
+    if let Some(i)=s.selected_line.filter(|&i|i<s.line_count){
+        let l=s.lines[i];let ok=s.clipboard.copy(l.bytes());say(s,if ok{b"Line queued to clipboard"}else{b"Local clipboard only / bridge busy"});
+    }else if s.command_len!=0{
+        let ok=s.clipboard.copy(&s.command[..s.command_len]);say(s,if ok{b"Input queued to clipboard"}else{b"Local clipboard only / bridge busy"});
+    }else{copy_output(s);}
+}
+fn shell_path(s:&Scene,arg:&[u8])->Option<Line>{
+    // Canonicalize bounded slash/backslash paths with . and .. components.
+    if arg.iter().any(|&v|v<=32||v>=127||v==b':'||v==b'"'||v==b'*'||v==b'?'){return None;}
+    let mut p=Line::from(b"/");
+    if !arg.starts_with(b"/")&&!arg.starts_with(b"\\")&&s.shell_cwd_len!=0{p=Line::from(&s.shell_cwd[..s.shell_cwd_len]);}
+    for c in arg.split(|&v|v==b'/'||v==b'\\'){
+        if c.is_empty()||c==b"."{continue;}
+        if c==b".."{p.len=p.bytes().iter().rposition(|&v|v==b'/').unwrap_or(0).max(1);continue;}
+        let slash=usize::from(p.len>1);
+        if p.len+slash+c.len()>64{return None;}
+        if slash!=0{p.bytes[p.len]=b'/';p.len+=1;}
+        p.bytes[p.len..p.len+c.len()].copy_from_slice(c);p.len+=c.len();
+    }
+    Some(p)
+}
+fn shell_cd(s:&mut Scene,arg:&[u8]){
+    let Some(p)=shell_path(s,arg)else{say(s,b"Invalid path");return;};
+    let mut entries=[DesktopEntry::EMPTY;16];
+    if p.bytes()!=b"/"&&crate::io::list_path(p.bytes(),&mut entries).is_err(){say(s,b"Directory not found");return;}
+    s.shell_cwd[..p.len].copy_from_slice(p.bytes());s.shell_cwd_len=p.len;say(s,p.bytes());
+}
+fn shell_dir(s:&mut Scene,arg:&[u8]){
+    let Some(p)=shell_path(s,arg)else{say(s,b"Invalid path");return;};
+    if p.bytes()==b"/"{say(s,b"/bin  /tmp  /ipc  /disk");return;}
+    let mut entries=[DesktopEntry::EMPTY;16];
+    match crate::io::list_path(p.bytes(),&mut entries){
+        Ok(n)=>{if n==0{say(s,b"(empty)");}
+            for e in &entries[..n]{let mut l=Line::from(&e.name[..e.len]);
+                if e.kind==4{let _=l.write_str("/");}else{let _=write!(l,"  {} bytes",e.size);}push(s,l);}
+        }
+        Err(e)=>say(s,e.as_bytes()),
+    }
+}
+fn shell_type(s:&mut Scene,arg:&[u8]){
+    let Some(p)=shell_path(s,arg)else{say(s,b"Invalid path");return;};
+    let mut b=[0u8;4096];
+    match crate::io::desktop_read(p.bytes(),&mut b){
+        Some(n)=>{
+            for l in b[..n].split(|&v|v==b'\n'){
+                let l=l.strip_suffix(b"\r").unwrap_or(l);
+                if l.is_empty(){say(s,b"");}else{for part in l.chunks(LINE_CAP){say(s,part);}}
+            }
+            if n==b.len(){say(s,b"Read limit: 4096 bytes");}
+            if p.bytes().starts_with(b"/disk/"){debug::write(b"AETHER TERMINAL DISK FILE READ\n");}
+        }
+        None=>say(s,b"File not found / access denied"),
+    }
 }
 fn terminal_focus(s:&Scene)->Option<usize>{
     if s.net_open||crate::gui::has_focus(){return None;}
     active(s).filter(|&i|s.windows[i].kind==2)
 }
 fn execute(s:&mut Scene){
-    let command=Line::from(&s.command[..s.command_len]);
+    let mut command=Line::from(&s.command[..s.command_len]);
+    s.scroll=0;s.selected_line=None;
+    remember(s,command);
     let mut echo=Line::from(b"$ ");let _=echo.write_str(core::str::from_utf8(command.bytes()).unwrap_or(""));push(s,echo);
-    s.command_len=0;refresh(s);
+    clear_input(s);refresh(s);
+    // CMD-like case-insensitive verb, preserve argument bytes.
+    let end=command.bytes().iter().position(|&b|b==b' ').unwrap_or(command.len);
+    command.bytes[..end].make_ascii_lowercase();
     let c=command.bytes();
-    if c==b"clear"{s.lines=[Line::EMPTY;12];s.line_count=0;}
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");}
-    else if c==b"version"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
+    if c==b"clear"||c==b"cls"{clear_output(s);}
+    else if c==b"copyout"{copy_output(s);}
+    else if c==b"history"||c==b"doskey /history"{
+        for i in 0..s.history_len{let l=s.history[i];push(s,l);}
+    }
+    else if c==b"pwd"||c==b"cd"{let l=Line::from(&s.shell_cwd[..s.shell_cwd_len]);say(s,l.bytes());}
+    else if let Some(p)=c.strip_prefix(b"cd "){shell_cd(s,p);}
+    else if c==b"echo"{say(s,b"");}
+    else if let Some(p)=c.strip_prefix(b"echo "){say(s,p);}
+    else if c==b"exit"{if let Some(i)=terminal_focus(s){s.windows[i].visible=false;}}
+    else if c==b"resolution"{
+        if let Some(d)=graphics::display(){let mut l=Line::EMPTY;let _=write!(l,"Native framebuffer: {} x {}",d.width,d.height);push(s,l);}
+    }
+    else if let Some(p)=c.strip_prefix(b"font "){
+        match p{b"1"=>s.font=1,b"2"=>s.font=2,b"3"=>s.font=3,_=>say(s,b"Usage: font 1|2|3")}
+    }
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");say(s,b"dir [PATH]  cd PATH  pwd  type PATH  echo TEXT");say(s,b"cls ver history doskey /history exit");say(s,b"md rd del ren copyout resolution font 1|2|3");say(s,b"Up/Down history; PgUp/PgDn scroll; Ctrl+Shift+C output");}
+    else if c==b"version"||c==b"ver"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
     else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 64 MiB / anonymous 32 MiB");}
     else if c==b"net"{
@@ -366,20 +526,9 @@ fn execute(s:&mut Scene){
         }
     }
     else if c==b"jobcancel"{crate::work::shell_cancel();say(s,b"Shell job cancelled");}
-    else if c==b"ls"||c==b"ls /"{say(s,b"/bin  /tmp  /ipc  /disk");}
-    else if let Some(arg)=c.strip_prefix(b"ls "){
-        let mut entries=[DesktopEntry::EMPTY;16];
-        match crate::io::list_path(arg,&mut entries){
-            Ok(n)=>{if n==0{say(s,b"(empty)");}
-                for e in &entries[..n]{let mut l=Line::from(&e.name[..e.len]);
-                    if e.kind==4{let _=l.write_str("/");}else{let _=write!(l,"  {} bytes",e.size);}push(s,l);}
-            }
-            Err(e)=>say(s,e.as_bytes()),
-        }
-    }
-    else if let Some(p)=c.strip_prefix(b"cat "){
-        let mut b=[0;96];match crate::io::desktop_read(p,&mut b){Some(n)=>{say(s,&b[..n]);if p.starts_with(b"/disk/"){debug::write(b"AETHER TERMINAL DISK FILE READ\n");}},None=>say(s,b"File not found / access denied")}
-    }
+    else if c==b"ls"||c==b"dir"{shell_dir(s,b"");}
+    else if let Some(p)=c.strip_prefix(b"ls ").or_else(||c.strip_prefix(b"dir ")){shell_dir(s,p);}
+    else if let Some(p)=c.strip_prefix(b"cat ").or_else(||c.strip_prefix(b"type ")){shell_type(s,p);}
     else if c.starts_with(b"ask4 ")||c.starts_with(b"askgpu4 ")||c.starts_with(b"askmoe ")||c.starts_with(b"askmoegpu "){
         let (prefix,gpu,moe)=if c.starts_with(b"askgpu4 "){(8,true,false)}
             else if c.starts_with(b"askmoegpu "){(10,true,true)}
@@ -447,7 +596,8 @@ fn execute(s:&mut Scene){
         }else{say(s,b"Invalid PID");}
     }
     else if let Some(p)=c.strip_prefix(b"exec "){
-        match crate::process::spawn_disk(p){Ok(pid)=>{let mut l=Line::EMPTY;let _=write!(l,"Started PID {}",pid);push(s,l);},Err(e)=>say(s,e.as_bytes())}
+        let Some(path)=shell_path(s,p)else{say(s,b"Invalid path");return;};
+        match crate::process::spawn_disk(path.bytes()){Ok(pid)=>{let mut l=Line::EMPTY;let _=write!(l,"Started PID {}",pid);push(s,l);},Err(e)=>say(s,e.as_bytes())}
     }
     else if c==b"ps"{
         let mut entries=[crate::scheduler::ProcessInfo{pid:0,state:0,ticks:0};crate::scheduler::MAX];
@@ -462,18 +612,19 @@ fn execute(s:&mut Scene){
             None=>say(s,b"Invalid PID"),
         }
     }
-    else if let Some(p)=c.strip_prefix(b"mkdir "){mutate(s,16,p,b"",0);}
+    else if let Some(p)=c.strip_prefix(b"mkdir ").or_else(||c.strip_prefix(b"md ")){mutate(s,16,p,b"",0);}
     else if let Some(p)=c.strip_prefix(b"touch "){mutate(s,100,p,b"",0);}
     else if let Some(p)=c.strip_prefix(b"write "){
         if let Some(i)=p.iter().position(|&v|v==b' '){
-            match crate::io::desktop_write(&p[..i],&p[i+1..]){
+            let Some(path)=shell_path(s,&p[..i])else{say(s,b"Invalid path");return;};
+            match crate::io::desktop_write(path.bytes(),&p[i+1..]){
                 Ok(())=>{say(s,b"OK");debug::write(b"AETHER VFS MUTATION COMPLETED\n");refresh(s);}
                 Err(e)=>{let mut l=Line::EMPTY;let _=write!(l,"VFS errno {}",e);push(s,l);}
             }
         }else{say(s,b"Usage: write PATH TEXT");}
     }
-    else if let Some(p)=c.strip_prefix(b"rm "){mutate(s,17,p,b"",0);}
-    else if let Some(p)=c.strip_prefix(b"mv "){
+    else if let Some(p)=c.strip_prefix(b"rm ").or_else(||c.strip_prefix(b"del ")).or_else(||c.strip_prefix(b"rd ")){mutate(s,17,p,b"",0);}
+    else if let Some(p)=c.strip_prefix(b"mv ").or_else(||c.strip_prefix(b"ren ")){
         if let Some(i)=p.iter().position(|&v|v==b' '){mutate(s,18,&p[..i],&p[i+1..],0);}else{say(s,b"Usage: mv OLD NEW");}
     }
     else if let Some(p)=c.strip_prefix(b"chmod "){
@@ -487,15 +638,28 @@ fn execute(s:&mut Scene){
     debug::write(b"AETHER TERMINAL COMMAND EXECUTED\n");
 }
 fn mutate(s:&mut Scene,op:u64,p:&[u8],q:&[u8],mode:u64){
-    match crate::io::desktop_mutate(op,p,q,mode){
+    let Some(path)=shell_path(s,p)else{say(s,b"Invalid path");return;};
+    let dest=if op==18{let Some(v)=shell_path(s,q)else{say(s,b"Invalid destination");return;};v}else{Line::EMPTY};
+    match crate::io::desktop_mutate(op,path.bytes(),dest.bytes(),mode){
         Ok(())=>{say(s,b"OK");debug::write(b"AETHER VFS MUTATION COMPLETED\n");refresh(s);}
         Err(e)=>{let mut l=Line::EMPTY;let _=write!(l,"VFS errno {}",e);push(s,l);}
     }
 }
-fn key_ascii(k:u8)->Option<u8>{
-    match k{0x02..=0x0b=>Some(b"1234567890"[(k-2)as usize]),0x10..=0x19=>Some(b"qwertyuiop"[(k-0x10)as usize]),
-        0x1e..=0x26=>Some(b"asdfghjkl"[(k-0x1e)as usize]),0x2c..=0x32=>Some(b"zxcvbnm"[(k-0x2c)as usize]),
-        0x39=>Some(b' '),0x35=>Some(b'/'),0x0c=>Some(b'-'),0x34=>Some(b'.'),_=>None}
+fn key_ascii(k:u8,shift:bool)->Option<u8>{
+    let b=match k{
+        0x02..=0x0b=>(if shift{b"!@#$%^&*()"}else{b"1234567890"})[(k-2)as usize],
+        0x10..=0x19=>b"qwertyuiop"[(k-0x10)as usize],
+        0x1e..=0x26=>b"asdfghjkl"[(k-0x1e)as usize],
+        0x2c..=0x32=>b"zxcvbnm"[(k-0x2c)as usize],
+        0x39=>b' ',0x35=>if shift{b'?'}else{b'/'},
+        0x0c=>if shift{b'_'}else{b'-'},0x0d=>if shift{b'+'}else{b'='},
+        0x1a=>if shift{b'{'}else{b'['},0x1b=>if shift{b'}'}else{b']'},
+        0x27=>if shift{b':'}else{b';'},0x28=>if shift{b'"'}else{b'\''},
+        0x29=>if shift{b'~'}else{b'\x60'},0x2b=>if shift{b'|'}else{b'\\'},
+        0x33=>if shift{b'<'}else{b','},0x34=>if shift{b'>'}else{b'.'},
+        _=>return None,
+    };
+    Some(if shift{b.to_ascii_uppercase()}else{b})
 }
 fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
     let r=w.r;panel(d,r,clip,focused);let inner=clip.intersect(rect(r.x+8,r.y+4,r.w-16,r.h-12));
@@ -534,14 +698,31 @@ fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
         }
         _=>{
             rounded(d,rect(r.x+9,r.y+49,r.w-18,r.h-59),inner,6,0x101013,0x09090b);
-            let rows=((r.h-102).max(0)/20)as usize;
-            let first=s.line_count.saturating_sub(rows);
-            for (i,l) in s.lines[first..s.line_count].iter().enumerate(){d.text(r.x+16,r.y+60+i as i32*20,l.bytes(),2,TEXT,inner);}
-            let y=r.y+r.h-34;d.text(r.x+16,y,b"$",2,LIGHT,inner);
-            let visible=((r.w-54).max(12)/12)as usize;
-            let first=s.command_len.saturating_sub(visible.saturating_sub(1));
-            d.text(r.x+34,y,&s.command[first..s.command_len],2,TEXT,inner);
-            let cx=r.x+34+(s.command_len-first)as i32*12;d.fill(rect(cx,y+14,10,2),inner,LIGHT);
+            let rows=term_rows(s,r);let cols=term_cols(s,r);let first=term_first(s,r);let step=10*s.font;
+            let body=inner.intersect(rect(r.x+12,r.y+58,r.w-24,rows as i32*step+2));
+            let mut row=0;
+            for (i,l) in s.lines[..s.line_count].iter().enumerate(){
+                for q in 0..line_rows(l,cols){
+                    if row>=first&&row<first+rows{
+                        let y=r.y+60+(row-first)as i32*step;
+                        let start=(q*cols).min(l.len);let end=(start+cols).min(l.len);
+                        if s.selected_line==Some(i){d.fill(rect(r.x+12,y-1,r.w-24,step),body,0x514523);}
+                        d.text(r.x+16,y,&l.bytes[start..end],s.font,TEXT,body);
+                    }
+                    row+=1;
+                }
+            }
+            let y=r.y+r.h-34;let cell=6*s.font;
+            d.text(r.x+16,y,b"$",s.font,LIGHT,inner);
+            let visible=((r.w-54).max(cell)/cell)as usize;
+            let first=s.caret.saturating_sub(visible.saturating_sub(1));
+            let end=(first+visible).min(s.command_len);
+            let x=r.x+16+cell*2;
+            if s.select_input{d.fill(rect(x,y-1,((end-first)as i32*cell).max(cell),step),inner,0x514523);}
+            d.text(x,y,&s.command[first..end],s.font,TEXT,inner);
+            let cx=x+(s.caret-first)as i32*cell;d.fill(rect(cx,y+7*s.font,cell-2,2),inner,LIGHT);
+            if s.scroll!=0{d.text(r.x+r.w-110,r.y+43,b"SCROLLBACK",1,LIGHT,inner);}
+
         }
     }
 }
@@ -595,16 +776,18 @@ fn maximize(s:&mut Scene,d:Display){
 }
 pub(crate) fn initialize(){
     let Some(d)=graphics::display()else{return;};let s=unsafe{&mut *SCENE.0.get()};
-    let left=if d.width>=700{78}else{8};let width=(d.width-left-16).min(580);let height=(d.height-144).max(96).min(340);
+    let left=if d.width>=700{78}else{8};let width=(d.width-left-16).min(820);let height=((d.height-160)/2).max(96).min(560);
     let right=(d.width-width-16).max(left);
     s.windows[0].r=rect(left,60,width.min(380),height.min(260));
     s.windows[1].r=rect(right,(d.height-height-86).max(60),width,height);
     s.windows[2].r=rect(right,60,width,height);
     s.x=d.width/2;s.y=d.height/2;s.online=true;
+    s.shell_cwd[0]=b'/';s.shell_cwd_len=1;
+    s.font=if d.height>=1200{3}else{2};
     s.clipboard.initialize();
     (s.wifi,s.wifi_len)=host_wifi();s.net=crate::net::status();refresh(s);
     if s.wifi_len!=0{debug::write(b"AETHER HOST WIFI BOOT LABEL READY\n");}
-    say(s,b"NULLXES AETHER / Native shell");say(s,b"Type help and press Enter.");say(s,b"Ctrl+C copy / Ctrl+V paste");
+    say(s,b"NULLXES AETHER / Native shell");say(s,b"Type help and press Enter.");say(s,b"Ctrl+C copy / Ctrl+V paste");say(s,b"Ctrl+Shift+C transcript / PgUp history");
     render(s,d,d.bounds());
     debug::write(b"AETHER WINDOW COMPOSITOR ONLINE\nAETHER COMPOSITOR FIRST FRAME PRESENTED\nAETHER COMPOSER 2.5 ONLINE\n");
 }
@@ -627,13 +810,16 @@ pub(crate) fn poll(){
             Event::Key(0x0f)=>{s.clipboard.cancel();crate::gui::defocus();if let Some(i)=(0..2).rev().find(|&i|s.windows[i].visible){focus(s,i);add(d.bounds());}}
             Event::Shortcut(k)=>{
                 if let Some(i)=terminal_focus(s){
-                    if k==0x2e{
-                        let v=if s.command_len!=0{Line::from(&s.command[..s.command_len])}else if s.line_count!=0{s.lines[s.line_count-1]}else{Line::EMPTY};
-                        s.clipboard.copy(v.bytes());debug::write(b"AETHER TERMINAL CLIPBOARD COPY\n");
-                    }else if k==0x2f{if let Some(v)=s.clipboard.paste(now){append_clip(s,v);}}
+                    if k==0x2e{copy_selected(s);}
+                    else if k==0xae{copy_output(s);}
+                    else if k==0x1e{s.select_input=true;s.selected_line=None;s.caret=s.command_len;}
+                    else if k==0x26{clear_output(s);}
+                    else if k==0x2f{if let Some(v)=s.clipboard.paste(now){append_clip(s,v);}}
                     add(s.windows[i].r);
                 }
             }
+            Event::Edit(k)=>{s.clipboard.cancel();if let Some(i)=terminal_focus(s){let r=s.windows[i].r;edit_key(s,r,k);add(r);}}
+            Event::ShiftKey(k)=>{s.clipboard.cancel();if !crate::gui::input_key(k){if let Some(i)=terminal_focus(s){if let Some(c)=key_ascii(k,true){let _=insert_input(s,&[c]);}add(s.windows[i].r);}}}
             Event::Key(k)=>{
                 s.clipboard.cancel();
                 if k==1&&s.net_open{s.net_open=false;add(d.bounds());}
@@ -644,9 +830,14 @@ pub(crate) fn poll(){
                 else if crate::gui::input_key(k){}
                 else if let Some(i)=active(s){
                     if s.windows[i].kind==2{
-                        if k==0x1c{execute(s);}
-                        else if k==0x0e{s.command_len=s.command_len.saturating_sub(1);}
-                        else if let Some(c)=key_ascii(k){if s.command_len<s.command.len(){s.command[s.command_len]=c;s.command_len+=1;}}
+                        if k==0x1c{execute(s);add(d.bounds());}
+                        else if k==1{clear_input(s);s.selected_line=None;s.scroll=0;}
+                        else if k==0x0e{
+                            if s.select_input{clear_input(s);}else if s.caret>0{
+                                s.command.copy_within(s.caret..s.command_len,s.caret-1);s.caret-=1;s.command_len-=1;
+                            }
+                        }
+                        else if let Some(c)=key_ascii(k,false){let _=insert_input(s,&[c]);}
                         add(s.windows[i].r);
                     }
                 }
@@ -666,6 +857,7 @@ pub(crate) fn poll(){
                         if close_button(r).contains(s.x,s.y)||min_button(r).contains(s.x,s.y){s.windows[2].visible=false;}
                         else if max_button(r).contains(s.x,s.y){maximize(s,d);}
                         else if s.y<r.y+40&&!w.maximized{s.drag=true;}
+                        else if w.kind==2{ s.selected_line=selected_at(s,r,s.y);s.select_input=false; }
                         else if w.kind==1{
                             if rect(r.x+r.w-44,r.y+r.h-54,32,24).contains(s.x,s.y){up(s);}
                             else if let Some(m)=(0..5).find(|&m|mount_button(r,m).contains(s.x,s.y)){mount(s,m);}
@@ -674,6 +866,7 @@ pub(crate) fn poll(){
                         }
                     }
                 }
+                if b&2!=0&&s.buttons&2==0{if let Some(i)=terminal_focus(s){if s.windows[i].r.contains(s.x,s.y){if let Some(v)=s.clipboard.paste(now){append_clip(s,v);}add(s.windows[i].r);}}}
                 if b&1==0{s.drag=false;}
                 if s.drag&&s.buttons&1!=0{
                     let r=&mut s.windows[2].r;let before=*r;
