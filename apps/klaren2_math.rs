@@ -119,7 +119,7 @@ impl Gpu{
         }
         self.jobs+=1;Ok(())
     }
-    fn matmul(&mut self,a:&[i32],b:&[i32],out:&mut[i32],m:usize,k:usize,n:usize)->R<()>{
+    fn matmul(&mut self,a:&[i32],b:&[i32],out:&mut[i32],m:usize,k:usize,n:usize,divisor:i64)->R<()>{
         // Row-major A[m,k], B[k,n], C[m,n]. Output tile spans arbitrary
         // rows/columns; each four-term partial dot runs in one workgroup.
         let parts=k.div_ceil(4);let tile=MAX_RECORDS/parts;
@@ -163,7 +163,7 @@ impl Gpu{
                     if (got-(raw>>16)).abs()>8+(absolute>>34){return Err("GPU dot numeric mismatch");}
                     sum+=got;
                 }
-                out[first+i]=clip(sum);
+                out[first+i]=clip(sum*65536/divisor);
             }
         }
         Ok(())
@@ -177,12 +177,15 @@ impl Engine{
     }
     pub(crate) fn gpu_jobs(&self)->usize{self.gpu.as_ref().map_or(0,|g|g.jobs)}
     pub(crate) fn matmul(&mut self,a:&[i32],b:&[i32],out:&mut[i32],m:usize,k:usize,n:usize)->R<()>{
-        if m==0||m>512||k==0||k>256||n==0||n>128||a.len()!=m*k||b.len()!=k*n||out.len()!=m*n{return Err("matrix shape");}
-        if let Some(g)=self.gpu.as_mut(){return g.matmul(a,b,out,m,k,n);}
+        self.matmul_scaled(a,b,out,m,k,n,65536)
+    }
+    pub(crate) fn matmul_scaled(&mut self,a:&[i32],b:&[i32],out:&mut[i32],m:usize,k:usize,n:usize,divisor:i64)->R<()>{
+        if divisor<=0||m==0||m>512||k==0||k>256||n==0||n>128||a.len()!=m*k||b.len()!=k*n||out.len()!=m*n{return Err("matrix shape");}
+        if let Some(g)=self.gpu.as_mut(){return g.matmul(a,b,out,m,k,n,divisor);}
         let mut col=[0i32;256];
         for j in 0..n{
             for i in 0..k{col[i]=b[i*n+j];}
-            for i in 0..m{out[i*n+j]=clip(dot(&a[i*k..(i+1)*k],&col[..k],self.avx));}
+            for i in 0..m{out[i*n+j]=clip(dot(&a[i*k..(i+1)*k],&col[..k],self.avx)*65536/divisor);}
         }
         Ok(())
     }
