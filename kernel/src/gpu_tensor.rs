@@ -436,7 +436,7 @@ impl Gpu{
             // DP4 has the same wire length as ADD. Fixed code only.
             let mut source=[0u8;BATCH_SHADER.len()];source.copy_from_slice(BATCH_SHADER);
             if op==F_BATCH_DOT{
-                let i=source.windows(4).position(|w|w==b"ADD ").filter(|&i|i==0||source[i-1]==b'\n').or_else(||source.windows(5).position(|w|w==b"\nADD ").map(|i|i+1)).ok_or(-22i64)?;
+                let i=source.windows(5).position(|w|w==b"\nADD ").map(|i|i+1).ok_or(-22i64)?;
                 source[i..i+3].copy_from_slice(b"DP4");
             }
             e.shader_handle(shader(op),&source)?;
@@ -468,7 +468,8 @@ impl Gpu{
             exact&=want.is_some();
             for j in 0..4{
                 let got=read32(page(slot),i*RECORD+32+j*4);
-                if !finite(got)||want.is_some_and(|v|!fp_equal(got,v[j])){
+                if !finite(got)||want.is_some_and(|v|!fp_equal(got,v[j]))||
+                    (op==F_BATCH_DOT&&!fp_equal(got,read32(page(slot),i*RECORD+32))){
                     debug::write(b"AETHER GPU TENSOR READBACK MISMATCH\n");return Err(-5);
                 }
             }
@@ -481,7 +482,9 @@ impl Gpu{
 }
 /// Shell convenience for operating on a generated vector sequence, with the
 /// same bounded persistent resource and queue as user-owned applications.
-pub(crate) fn shell_batch(n:u64)->Result<u64,i64>{
+pub(crate) fn shell_batch(n:u64)->Result<u64,i64>{shell_batch_kind(n,F_BATCH_ADD)}
+pub(crate) fn shell_dot_batch(n:u64)->Result<u64,i64>{shell_batch_kind(n,F_BATCH_DOT)}
+fn shell_batch_kind(n:u64,op:u32)->Result<u64,i64>{
     let _g=IrqGuard::new();
     let g=(unsafe{&mut*GPU.0.get()}).as_mut().ok_or(-19i64)?;
     if g.tensor.buffers[0].handle==0{return Err(-9);}
@@ -494,5 +497,5 @@ pub(crate) fn shell_batch(n:u64)->Result<u64,i64>{
     }
     let bytes=g.tensor.buffers[0].bytes;
     g.tensor_transfer(0,true,bytes)?;
-    g.tensor_batch_submit(0,n,F_BATCH_ADD)
+    g.tensor_batch_submit(0,n,op)
 }
