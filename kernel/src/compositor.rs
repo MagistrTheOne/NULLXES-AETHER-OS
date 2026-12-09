@@ -379,8 +379,14 @@ fn shell_copy(s:&mut Scene,arg:&[u8]){
     let mut b=[0u8;4097];
     let Some(n)=crate::io::desktop_read(src.bytes(),&mut b)else{say(s,b"Source file unavailable");return;};
     if n>4096{say(s,b"Copy limit: 4096 bytes");return;}
-    // New destination only, under writable /tmp. Never overwrite an
-    // existing file or mutate persistent disk.
+    // Explicit /data destination is the validated NVMe data volume.
+    // Copy remains create-only, boot disk remains read-only.
+    if dst.bytes().starts_with(b"/data/"){
+        match crate::datafs::create(dst.bytes(),&b[..n]){
+            Ok(())=>{let mut l=Line::EMPTY;let _=write!(l,"Persisted {} bytes",n);push(s,l);}
+            Err(e)=>say(s,e.as_bytes()),
+        }return;
+    }
     let result=crate::io::desktop_mutate(100,dst.bytes(),b"",0);
     if let Err(e)=result{let mut l=Line::EMPTY;let _=write!(l,"Copy errno {}",e);push(s,l);return;}
     if let Err(e)=crate::io::desktop_write(dst.bytes(),&b[..n]){
@@ -455,7 +461,7 @@ fn execute(s:&mut Scene){
     }
     else if c==b"presentstats"{
         if let Some((queued,phase,submitted,completed,merged,waits))=crate::gpu::present_stats(){
-            for (label,n) in [("Pending regions",queued as u64),("Present phase",phase as u64),("Transfers submitted",submitted),("Flushes completed",completed),("Coalesced regions",merged),("Sync queue waits",waits)]{
+            for (label,n) in [("Pending regions",queued as u64),("Present phase",phase as u64),("Transfers submitted",submitted),("Flushes completed",completed),("Coalesced regions",merged),("Sync queue drains",waits)]{
                 let mut l=Line::EMPTY;let _=write!(l,"{}: {}",label,n);push(s,l);
             }
         }else{say(s,b"GPU present unavailable");}
@@ -466,11 +472,16 @@ fn execute(s:&mut Scene){
         if let Some(n)=crate::nvme::capacity(){let mut l=Line::EMPTY;let _=write!(l,"NVMe: {} sectors",n);push(s,l);}else{say(s,b"NVMe offline/absent");}
         say(s,crate::datafs::status().as_bytes());
     }
-    else if let Some(p)=c.strip_prefix(b"persist "){
+    else if let Some(p)=c.strip_prefix(b"persistdel "){
+        let mut path=Line::from(b"/data/");let _=path.write_str(core::str::from_utf8(p).unwrap_or(""));
+        match crate::datafs::remove(path.bytes()){Ok(())=>say(s,b"Persistent file removed"),Err(e)=>say(s,e.as_bytes())}
+    }
+    else if let Some(p)=c.strip_prefix(b"persist ").or_else(||c.strip_prefix(b"persistset ")){
         if let Some(i)=p.iter().position(|&b|b==b' '){
             let mut path=Line::from(b"/data/");let name=&p[..i];
             if let Ok(name)=core::str::from_utf8(name){let _=path.write_str(name);}
-            match crate::datafs::create(path.bytes(),&p[i+1..]){
+            let result=if c.starts_with(b"persistset "){crate::datafs::replace(path.bytes(),&p[i+1..])}else{crate::datafs::create(path.bytes(),&p[i+1..])};
+            match result{
                 Ok(())=>say(s,b"Persistent file committed"),
                 Err(e)=>say(s,e.as_bytes()),
             }
@@ -490,7 +501,7 @@ fn execute(s:&mut Scene){
     else if let Some(p)=c.strip_prefix(b"font "){
         match p{b"1"=>s.font=1,b"2"=>s.font=2,b"3"=>s.font=3,_=>say(s,b"Usage: font 1|2|3")}
     }
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"open settings | tasks | chat | notifications | files");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");say(s,b"dir [PATH]  cd PATH  pwd  type PATH  echo TEXT");say(s,b"cls ver history doskey /history exit");say(s,b"md rd del ren copy SRC DEST");say(s,b"copyout copylog PID resolution font 1|2|3");say(s,b"renderstats / presentstats - diagnostics");say(s,b"storage | dir /data | persist NAME.EXT TEXT");say(s,b"cpuinfo - validated MADT topology");say(s,b"tasklist ipconfig");say(s,b"Up/Down history; PgUp/PgDn scroll; Ctrl+Shift+C output");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"open settings | tasks | chat | notifications | files");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");say(s,b"dir [PATH]  cd PATH  pwd  type PATH  echo TEXT");say(s,b"cls ver history doskey /history exit");say(s,b"md rd del ren copy SRC DEST");say(s,b"copyout copylog PID resolution font 1|2|3");say(s,b"renderstats / presentstats - diagnostics");say(s,b"storage | dir /data | persist NAME.EXT TEXT");say(s,b"persistset NAME.EXT TEXT | persistdel NAME.EXT");say(s,b"cpuinfo - validated MADT topology");say(s,b"tasklist ipconfig");say(s,b"Up/Down history; PgUp/PgDn scroll; Ctrl+Shift+C output");}
     else if c==b"version"||c==b"ver"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 3.0 GOLD");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",crate::timer::ticks()/100);push(s,l);}
     else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",crate::memory::free_count()/256);push(s,l);say(s,b"User VA 1024 MiB / private quota 256 MiB");let (m,f)=crate::memory::high_counts();let mut l=Line::EMPTY;let _=write!(l,"PMM above 4 GiB: {} MiB / free {} MiB",m/256,f/256);push(s,l);}

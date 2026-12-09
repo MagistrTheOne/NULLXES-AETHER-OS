@@ -57,6 +57,8 @@ impl Controller{
         let mut c=[0;16];c[0]=6;c[1]=nsid;c[10]=cns;self.prp(&mut c,4);self.submit(0,c)?;Ok(())
     }
     fn io_queue(&mut self)->Result<(),&'static str>{
+        let mut features=[0;16];features[0]=9;features[10]=7;features[11]=0;
+        self.submit(0,features)?; // Set Features: one I/O SQ and CQ
         let mut c=[0;16];c[0]=5;self.prp(&mut c,3);c[10]=1|(u32::from(DEPTH-1)<<16);c[11]=1;
         self.submit(0,c)?;
         let mut c=[0;16];c[0]=1;self.prp(&mut c,2);c[10]=1|(u32::from(DEPTH-1)<<16);c[11]=1|(1<<16);

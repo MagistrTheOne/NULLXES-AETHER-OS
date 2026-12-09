@@ -1,6 +1,6 @@
 //! Explicit opt-in FAT32 data volume on NVMe namespace 1.
 //! Only the image layout produced by tools/make_data_disk.py is writable.
-//! Root-only 8.3 files, create-only, <=4096 bytes; boot disk remains RO.
+//! Root-only 8.3 files, create/replace/delete, <=4096 bytes; boot disk remains RO.
 //! Publish directory entries last, mark both FATs dirty before mutation.
 //! Interrupted/failed transactions require offline recovery, never auto-repair.
 use core::cell::UnsafeCell;
@@ -130,7 +130,7 @@ pub(crate) fn initialize(){
 }
 pub(crate) fn status()->&'static str{
     let _g=IrqGuard::new();let s=state();
-    if nvme::capacity().is_none()||s.volume.is_none(){"Data volume absent/offline"}else if s.writable{"Data FAT32 /data: create-only RW, 4KiB max"}else{"Data FAT32 /data: RO; offline recovery required"}
+    if nvme::capacity().is_none()||s.volume.is_none(){"Data volume absent/offline"}else if s.writable{"Data FAT32 /data: bounded RW, 4KiB per file"}else{"Data FAT32 /data: RO; offline recovery required"}
 }
 fn name(path:&[u8])->Result<[u8;11],&'static str>{
     let name=path.strip_prefix(b"/data/").ok_or("Data path")?;
@@ -172,36 +172,78 @@ pub(crate) fn read_file(path:&[u8],out:&mut[u8])->Result<usize,&'static str>{
         if done<count{c=v.fat_get(c)?;}
     }Ok(done)
 }
-pub(crate) fn create(path:&[u8],data:&[u8])->Result<(),&'static str>{
-    let _g=IrqGuard::new();
-    let name=name(path)?;
-    if data.is_empty()||data.len()>MAX_FILE{return Err("Data write limit: 1..4096 bytes");}
-    let s=state();let v=s.volume.ok_or("Data volume absent")?;
-    if !s.writable{return Err("Data volume read-only");}
-    let mut slot=None;let mut exists=false;
+#[derive(Clone,Copy)]
+struct Record{lba:u64,offset:usize,name:[u8;11],first:u32,size:usize,raw:[u8;32]}
+struct Directory{records:[Option<Record>;127],count:usize,slot:Option<(u64,usize,u8)>}
+impl Directory{
+    fn find(&self,name:[u8;11])->Option<Record>{self.records[..self.count].iter().flatten().copied().find(|r|r.name==name)}
+}
+fn chain(v:Volume,mut c:u32,len:usize)->Result<([u32;8],usize),&'static str>{
+    if len==0||len>MAX_FILE{return Err("Unsupported data file length");}
+    let n=len.div_ceil(512);let mut frames=[0;8];
+    for i in 0..n{
+        if c<=ROOT_LAST||frames[..i].contains(&c){return Err("Data chain duplicate/reserved cluster");}
+        let _=v.sector(c)?;frames[i]=c;
+        let next=v.fat_get(c)?;
+        if i+1==n{if next<0x0fff_fff8{return Err("Data chain missing EOC");}}
+        else{c=next;}
+    }Ok((frames,n))
+}
+fn inspect(v:Volume)->Result<Directory,&'static str>{
+    let mut dir=Directory{records:[None;127],count:0,slot:None};
+    let mut error=None;
     v.walk(|lba,o,e|{
-        if e[0]==0||e[0]==0xe5{if slot.is_none(){slot=Some((lba,o,e[0]));}}
-        else if e[..11]==name{exists=true;return false;}
-        true
+        if e[0]==0||e[0]==0xe5{
+            if dir.slot.is_none(){dir.slot=Some((lba,o,e[0]));}
+            return true;
+        }
+        if lba==v.data&&o==0&&e[..11]==*LABEL&&e[11]==8{return true;}
+        if !ordinary(e)||e[11]&!0x20!=0||e[..11].iter().any(|&b|!(b==b' '||b.is_ascii_uppercase()||b.is_ascii_digit()||matches!(b,b'_'|b'-'))){
+            error=Some("Unsupported root entry; mount read-only");return false;
+        }
+        let name:[u8;11]=e[..11].try_into().unwrap();
+        if dir.count==dir.records.len()||dir.find(name).is_some(){error=Some("Duplicate/full data directory");return false;}
+        dir.records[dir.count]=Some(Record{lba,offset:o,name,first:cluster(e),size:u32at(e,28)as usize,raw:e.try_into().unwrap()});
+        dir.count+=1;true
     })?;
-    if exists{return Err("Data file already exists; no overwrite");}
-    let (lba,o,old)=slot.ok_or("Data root full")?;
-    let needed=data.len().div_ceil(512);let mut frames=[0u32;8];let mut n=0;
-    // Search a bounded initial window; never allocate a referenced/nonzero FAT
-    // entry. This format is private, not a general-purpose FAT repair tool.
+    if let Some(e)=error{return Err(e);}
+    let mut used=[0u32;127*8];let mut len=0;
+    for r in dir.records[..dir.count].iter().flatten(){
+        let (frames,n)=chain(v,r.first,r.size)?;
+        for &c in &frames[..n]{
+            if used[..len].contains(&c){return Err("Cross-linked data file");}
+            used[len]=c;len+=1;
+        }
+    }
+    Ok(dir)
+}
+fn allocate(v:Volume,needed:usize)->Result<[u32;8],&'static str>{
+    let mut frames=[0u32;8];let mut n=0;
     for index in 0..v.fat_size.min(256){
         let b=v.fat_pair(index)?;
         for off in 0..128usize{
             let c=(index*128+off as u64)as u32;
             if c<=ROOT_LAST||c>=v.clusters+2{continue;}
-            if u32at(&b,off*4)&0x0fff_ffff==0{frames[n]=c;n+=1;if n==needed{break;}}
-        }if n==needed{break;}
-    }
-    if n!=needed{return Err("Data allocation window exhausted");}
-    // From here on a failure may leave leaked clusters or incomplete mirror.
-    // Disable writes until offline inspection; never recycle uncertain DMA.
-    s.writable=false;
-    v.dirty(true)?;
+            if u32at(&b,off*4)&0x0fff_ffff==0{frames[n]=c;n+=1;if n==needed{return Ok(frames);}}
+        }
+    }Err("Data allocation window exhausted")
+}
+pub(crate) fn create(path:&[u8],data:&[u8])->Result<(),&'static str>{save(path,data,false)}
+pub(crate) fn replace(path:&[u8],data:&[u8])->Result<(),&'static str>{save(path,data,true)}
+fn save(path:&[u8],data:&[u8],replace:bool)->Result<(),&'static str>{
+    let _g=IrqGuard::new();let name=name(path)?;
+    if data.is_empty()||data.len()>MAX_FILE{return Err("Data write limit: 1..4096 bytes");}
+    let s=state();let v=s.volume.ok_or("Data volume absent")?;
+    if !s.writable{return Err("Data volume read-only");}
+    let dir=match inspect(v){Ok(d)=>d,Err(e)=>{s.writable=false;return Err(e);}};
+    let existing=dir.find(name);
+    if existing.is_some()&&!replace{return Err("Data file already exists; use persistset");}
+    let (lba,o,old)=if let Some(r)=existing{(r.lba,r.offset,r.raw[0])}else{dir.slot.ok_or("Data root full")?};
+    let (old_frames,old_n)=match existing{Some(r)=>chain(v,r.first,r.size)?,None=>([0;8],0)};
+    let needed=data.len().div_ceil(512);let frames=allocate(v,needed)?;
+    // Publish a new chain, update directory, then reclaim the old chain.
+    // Interrupted metadata transactions leave the volume dirty (no auto-repair).
+    s.writable=false;v.dirty(true)?;
     for (i,chunk) in data.chunks(512).enumerate(){
         let mut b=[0u8;512];b[..chunk.len()].copy_from_slice(chunk);nvme::write_sector(v.sector(frames[i])?,&b)?;
     }
@@ -209,11 +251,27 @@ pub(crate) fn create(path:&[u8],data:&[u8])->Result<(),&'static str>{
     for i in 0..needed{v.fat_set(frames[i],if i+1==needed{0x0fff_ffff}else{frames[i+1]})?;}
     nvme::flush()?;
     let mut b=read(lba)?;
-    if b[o]!=old{return Err("Data directory changed");}
+    if b[o]!=old||existing.is_some_and(|r|b[o..o+32]!=r.raw){return Err("Data directory changed");}
     let e=&mut b[o..o+32];e.fill(0);e[..11].copy_from_slice(&name);e[11]=0x20;
     e[20..22].copy_from_slice(&((frames[0]>>16)as u16).to_le_bytes());
     e[26..28].copy_from_slice(&(frames[0]as u16).to_le_bytes());put32(e,28,data.len()as u32);
     nvme::write_sector(lba,&b)?;nvme::flush()?;
-    v.dirty(false)?;s.writable=true;
+    for &c in &old_frames[..old_n]{v.fat_set(c,0)?;}
+    nvme::flush()?;v.dirty(false)?;s.writable=true;
     debug::write(b"AETHER DATA FAT32 FILE COMMITTED\n");Ok(())
+}
+pub(crate) fn remove(path:&[u8])->Result<(),&'static str>{
+    let _g=IrqGuard::new();let name=name(path)?;
+    let s=state();let v=s.volume.ok_or("Data volume absent")?;
+    if !s.writable{return Err("Data volume read-only");}
+    let dir=match inspect(v){Ok(d)=>d,Err(e)=>{s.writable=false;return Err(e);}};
+    let r=dir.find(name).ok_or("Data file not found")?;
+    let (frames,n)=chain(v,r.first,r.size)?;
+    s.writable=false;v.dirty(true)?;
+    let mut b=read(r.lba)?;
+    if b[r.offset..r.offset+32]!=r.raw{return Err("Data directory changed");}
+    b[r.offset]=0xe5;nvme::write_sector(r.lba,&b)?;nvme::flush()?;
+    for &c in &frames[..n]{v.fat_set(c,0)?;}
+    nvme::flush()?;v.dirty(false)?;s.writable=true;
+    debug::write(b"AETHER DATA FAT32 FILE REMOVED\n");Ok(())
 }
