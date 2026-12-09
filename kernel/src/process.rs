@@ -175,9 +175,15 @@ pub(crate) fn spawn_ai(prompt:&[u8],gpu:bool)->Result<u64,&'static str>{
 
 
 pub(crate) fn spawn_ai_session(prompt:&[u8],gpu:bool)->Result<u64,&'static str>{
+    spawn_ai_session_path(prompt,gpu,b"/disk/apps/KLAREN3.ELF")
+}
+pub(crate) fn spawn_ai_session_v4(prompt:&[u8],gpu:bool,moe:bool)->Result<u64,&'static str>{
+    spawn_ai_session_path(prompt,gpu,if moe{b"/disk/apps/KLRMOE.ELF"}else{b"/disk/apps/KLAREN4.ELF"})
+}
+fn spawn_ai_session_path(prompt:&[u8],gpu:bool,path:&[u8])->Result<u64,&'static str>{
     let _g=scheduler::IrqGuard::new();
     if prompt.is_empty()||prompt.len()>88{return Err("AI prompt length");}
-    let pid=spawn_disk(b"/disk/apps/KLAREN3.ELF")?;
+    let pid=spawn_disk(path)?;
     let id=scheduler::slot_for_pid(pid).ok_or("session slot missing")?;
     if crate::io::stage_ai_prompt(pid,gpu,prompt).is_err(){
         let _=terminate(pid);return Err("AI prompt staging failed");
@@ -192,7 +198,7 @@ pub(crate) fn send_ai_session(pid:u64,prompt:&[u8])->Result<(),&'static str>{
     let id=scheduler::slot_for_pid(pid).ok_or("session PID not found")?;
     let m=unsafe{&*MANAGER.0.get()};
     let p=m.slots[id].as_ref().filter(|p|p.pid==pid&&p.kind==3).ok_or("session owner missing")?;
-    let gpu=p.ai_gpu.ok_or("not a V3 AI session")?;
+    let gpu=p.ai_gpu.ok_or("not an AI session")?;
     crate::io::stage_ai_prompt(pid,gpu,prompt).map_err(|_|"AI request pending or RAMFS full")?;
     debug::write(b"AETHER AI SESSION REQUEST QUEUED\n");Ok(())
 }
