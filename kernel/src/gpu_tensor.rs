@@ -35,8 +35,8 @@ const FMUL:&str="MUL TEMP[2], TEMP[0], TEMP[1]\n";
 struct Job{handle:u64,op:u32,records:usize,state:u8,error:i64,result:[u32;4],exact:bool}
 impl Job{const EMPTY:Self=Self{handle:0,op:0,records:0,state:0,error:0,result:[0;4],exact:false};}
 #[derive(Clone,Copy)]
-struct Buffer{handle:u64,pid:u64,bytes:usize,shaders:u8,usable:bool,job:Job}
-impl Buffer{const EMPTY:Self=Self{handle:0,pid:0,bytes:0,shaders:0,usable:false,job:Job::EMPTY};}
+struct Buffer{handle:u64,pid:u64,bytes:usize,max_grid:u32,shaders:u8,usable:bool,job:Job}
+impl Buffer{const EMPTY:Self=Self{handle:0,pid:0,bytes:0,max_grid:0,shaders:0,usable:false,job:Job::EMPTY};}
 pub(super) struct Engine{pa:u64,buffers:[Buffer;SLOTS],cursor:usize,completed:u64}
 impl Engine{
     pub(super) const fn new(pa:u64)->Self{Self{pa,buffers:[Buffer::EMPTY;SLOTS],cursor:0,completed:0}}
@@ -155,7 +155,7 @@ impl Gpu{
         })();
         if created.is_err(){self.quarantine();return Err(-5);}
         if self.tensor_transfer(slot,true,bytes as usize).is_err(){self.quarantine();return Err(-5);}
-        self.tensor.buffers[slot]=Buffer{handle:h,pid,bytes:bytes as usize,shaders:0,usable:true,job:Job::EMPTY};
+        self.tensor.buffers[slot]=Buffer{handle:h,pid,bytes:bytes as usize,max_grid:caps.grid[0],shaders:0,usable:true,job:Job::EMPTY};
         debug::write(b"AETHER GPU PERSISTENT TENSOR BUFFER CREATED\n");Ok(h)
     }
     fn tensor_close(&mut self,slot:usize)->Result<u64,i64>{
@@ -414,8 +414,8 @@ impl Gpu{
     fn batch_bounds(&mut self,slot:usize,n:u64)->Result<usize,i64>{
         self.tensor_idle(slot)?;
         if n==0||n>self.tensor.buffers[slot].bytes as u64/RECORD as u64{return Err(-22);}
-        let caps=self.renderer_caps()?;
-        if !caps.compute||n>u64::from(caps.grid[0]){return Err(-95);}
+        // Capabilities are immutable for this live device/context.
+        if n>u64::from(self.tensor.buffers[slot].max_grid){return Err(-95);}
         Ok(n as usize)
     }
     fn tensor_batch_submit(&mut self,slot:usize,n:u64,op:u32)->Result<u64,i64>{
@@ -449,7 +449,9 @@ impl Gpu{
             let want=reference(if op==F_BATCH_DOT{F_BATCH_DOT}else{F_ADD},batch_input(slot,i));
             for j in 0..4{write32(page(slot),i*RECORD+32+j*4,want.map_or(POISON,|v|!v[j]));}
         }
-        self.tensor_transfer(slot,true,b.bytes)?;
+        // Only the active records are consumed by this shader. Unused
+        // backing stays local; explicit immediate writes still upload all.
+        self.tensor_transfer(slot,true,n*RECORD)?;
         let mut e=Encoder::new();
         e.cmd(31,0,&[shader(op),COMPUTE_STAGE])?;
         e.cmd(34,0,&[COMPUTE_STAGE,0,0,(n*RECORD)as u32,res(slot)])?;
@@ -460,7 +462,7 @@ impl Gpu{
             let want=reference(if op==F_BATCH_DOT{F_BATCH_DOT}else{F_ADD},batch_input(slot,i));
             for j in 0..4{write32(page(slot),i*RECORD+32+j*4,want.map_or(POISON,|v|!v[j]));}
         }
-        self.tensor_transfer(slot,false,b.bytes)?;
+        self.tensor_transfer(slot,false,n*RECORD)?;
         if batch_hash(slot,n)!=hash{return Err(-5);}
         let mut exact=true;
         for i in 0..n{
