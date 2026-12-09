@@ -1,9 +1,15 @@
-//! Composer 2.5. Native trusted kernel shell, bounded widgets and VFS viewer.
+//! Composer 3.0 GOLD. Native trusted kernel shell, bounded widgets and VFS viewer.
 //! No web runtime, heap allocations, user surfaces or privileged command execution.
 use core::{cell::UnsafeCell,fmt::{self,Write}};
 use crate::{debug,graphics::{self,Display,Rect},input::Event,io::DesktopEntry};
-const GOLD:u32=0xd4af37;const LIGHT:u32=0xf5d78c;const TEXT:u32=0xd9dde4;const MUTED:u32=0xa0a0a6;
-const BG:u32=0x0b0b0d;
+mod theme;
+mod widgets;
+mod desktop;
+mod windows;
+use windows::{focus,launch,maximize};
+mod wallpaper;
+use theme::*;
+use widgets::*;
 const LINE_CAP:usize=256;
 const CMD_CAP:usize=192;
 const SCROLLBACK:usize=128;
@@ -12,7 +18,7 @@ const EMPTY:Rect=Rect{x:0,y:0,w:0,h:0};
 const MOUNTS:[&[u8];5]=[b"/",b"/bin",b"/tmp",b"/ipc",b"/disk"];
 #[derive(Clone,Copy)]
 struct Window{r:Rect,restore:Rect,kind:u8,visible:bool,maximized:bool}
-const fn window(kind:u8)->Window{Window{r:EMPTY,restore:EMPTY,kind,visible:true,maximized:false}}
+const fn window(kind:u8)->Window{Window{r:EMPTY,restore:EMPTY,kind,visible:kind<3,maximized:false}}
 #[derive(Clone,Copy)]
 struct Line{bytes:[u8;LINE_CAP],len:usize}
 impl Line{
@@ -24,9 +30,9 @@ impl Write for Line{
     fn write_str(&mut self,s:&str)->fmt::Result{let n=s.len().min(LINE_CAP-self.len);self.bytes[self.len..self.len+n].copy_from_slice(&s.as_bytes()[..n]);self.len+=n;Ok(())}
 }
 struct Scene{
-    windows:[Window;3],x:i32,y:i32,buttons:u8,drag:bool,online:bool,first_input:bool,
+    desk:desktop::Desktop,windows:[Window;7],x:i32,y:i32,buttons:u8,drag:bool,online:bool,first_input:bool,
     net:crate::net::Status,net_open:bool,wifi:[u8;32],wifi_len:usize,
-    mount:usize,cwd:[u8;64],cwd_len:usize,gui_gen:u64,entries:[DesktopEntry;16],count:usize,selected:usize,preview:Line,
+    file_first:usize,mount:usize,cwd:[u8;64],cwd_len:usize,gui_gen:u64,entries:[DesktopEntry;16],count:usize,selected:usize,preview:Line,
     lines:[Line;SCROLLBACK],line_count:usize,command:[u8;CMD_CAP],command_len:usize,
     caret:usize,select_input:bool,selected_line:Option<usize>,scroll:usize,font:i32,
     history:[Line;HISTORY],history_len:usize,history_pos:usize,draft:Line,shell_cwd:[u8;64],shell_cwd_len:usize,
@@ -35,9 +41,9 @@ struct Scene{
 }
 struct Global(UnsafeCell<Scene>);unsafe impl Sync for Global{}
 static SCENE:Global=Global(UnsafeCell::new(Scene{
-    windows:[window(0),window(1),window(2)],x:0,y:0,buttons:0,drag:false,online:false,first_input:false,
-    net:crate::net::Status{level:0,dns_failed:false},net_open:false,wifi:[0;32],wifi_len:0,
-    mount:0,cwd:[0;64],cwd_len:0,gui_gen:0,entries:[DesktopEntry::EMPTY;16],count:0,selected:usize::MAX,preview:Line::EMPTY,
+    desk:desktop::Desktop::new(),windows:[window(0),window(1),window(2),window(4),window(5),window(6),window(7)],x:0,y:0,buttons:0,drag:false,online:false,first_input:false,
+    net:crate::net::Status{level:0,dns_failed:false,ipv4:None,gateway:false},net_open:false,wifi:[0;32],wifi_len:0,
+    file_first:0,mount:0,cwd:[0;64],cwd_len:0,gui_gen:0,entries:[DesktopEntry::EMPTY;16],count:0,selected:usize::MAX,preview:Line::EMPTY,
     lines:[Line::EMPTY;SCROLLBACK],line_count:0,command:[0;CMD_CAP],command_len:0,
     caret:0,select_input:false,selected_line:None,scroll:0,font:2,
     history:[Line::EMPTY;HISTORY],history_len:0,history_pos:0,draft:Line::EMPTY,shell_cwd:[0;64],shell_cwd_len:0,
@@ -75,53 +81,21 @@ fn host_wifi()->([u8;32],usize){
     ([0;32],0)
 }
 
-fn blend(a:u32,b:u32,t:u32)->u32{
-    let mix=|shift:u32|((((a>>shift)&255)*(256-t)+((b>>shift)&255)*t)>>8)<<shift;
-    mix(16)|mix(8)|mix(0)
-}
-// Rounded scanlines, integer-only gradient. No floating point in kernel.
-fn rounded(d:Display,r:Rect,clip:Rect,radius:i32,top:u32,bottom:u32){
-    if r.w<=0||r.h<=0{return;}
-    let rad=radius.max(0).min(r.w/2).min(r.h/2);let area=r.intersect(clip).intersect(d.bounds());
-    for y in area.y..area.y+area.h{
-        let rel=y-r.y;let edge=rel.min(r.h-1-rel);let mut inset=0;
-        if edge<rad{let dy=rad-1-edge;while inset<rad&&(rad-1-inset)*(rad-1-inset)+dy*dy>rad*rad{inset+=1;}}
-        let color=blend(top,bottom,(rel as u32*256/r.h as u32).min(256));
-        d.fill(rect(r.x+inset,y,r.w-2*inset,1),clip,color);
-    }
-}
-fn panel(d:Display,r:Rect,clip:Rect,active:bool){
-    rounded(d,rect(r.x+4,r.y+6,r.w,r.h),clip,12,0x080809,0x080809);
-    rounded(d,r,clip,11,if active{LIGHT}else{0x51515a},if active{0x776021}else{0x2a2a2f});
-    rounded(d,rect(r.x+1,r.y+1,r.w-2,r.h-2),clip,10,0x202027,0x141418);
-}
-fn button(d:Display,r:Rect,clip:Rect,active:bool){
-    rounded(d,r,clip,8,if active{0x9e7f35}else{0x393940},0x111113);
-    rounded(d,rect(r.x+1,r.y+1,r.w-2,r.h-2),clip,7,if active{0x504222}else{0x2b2b31},0x17171b);
-}
-fn icon(d:Display,k:u8,x:i32,y:i32,clip:Rect,color:u32){
-    match k{
-        0=>{rounded(d,rect(x,y,30,23),clip,4,LIGHT,0x806020);rounded(d,rect(x+3,y+3,24,15),clip,2,0x353840,0x15151a);d.fill(rect(x+12,y+23,6,5),clip,GOLD);d.fill(rect(x+6,y+28,18,2),clip,LIGHT);}
-        1=>{rounded(d,rect(x+1,y+2,15,10),clip,3,LIGHT,0xa27e2f);rounded(d,rect(x,y+8,32,24),clip,4,0xc49a43,0x6a4d19);rounded(d,rect(x+2,y+10,28,19),clip,3,LIGHT,0xa67c31);}
-        2=>{rounded(d,rect(x,y+3,32,26),clip,5,LIGHT,0x816124);rounded(d,rect(x+2,y+5,28,22),clip,4,0x24242a,0x09090b);d.text(x+5,y+10,b">_",2,LIGHT,clip);}
-        3=>{rounded(d,rect(x,y+4,30,22),clip,4,color,0x4b4534);rounded(d,rect(x+2,y+6,26,17),clip,3,0x25252b,0x101013);for i in 0..3{d.fill(rect(x+5+i*7,y+10,4,7),clip,color);}d.fill(rect(x+12,y+26,6,4),clip,color);}
-        _=>{rounded(d,rect(x+5,y,22,30),clip,3,0xf0e0b5,0x937746);d.fill(rect(x+9,y+9,14,2),clip,0x786438);d.fill(rect(x+9,y+15,14,2),clip,0x786438);}
-    }
-}
 fn net_label(s:&Scene)->&'static[u8]{match s.net.level{0=>b"OFFLINE",1=>b"LINK",2=>b"ARP",3=>b"DHCP",4=>b"LAN",_=>b"DNS OK"}}
 fn net_color(s:&Scene)->u32{match s.net.level{0=>0xe16b6b,1..=3=>GOLD,4 if s.net.dns_failed=>0xd9a64c,4=>0x8aaec8,_=>0x6bc78a}}
 fn net_area(d:Display)->Rect{rect(d.width-152,0,152,48)}
 fn popup(d:Display)->Rect{rect((d.width-430).max(8),58,(d.width-16).min(414),(d.height-76).min(226))}
-fn dock(d:Display)->Rect{rect(d.width/2-130,d.height-76,260,64)}
-fn dock_button(d:Display,i:i32)->Rect{let r=dock(d);rect(r.x+8+i*62,r.y+5,57,54)}
+fn dock(d:Display)->Rect{rect((d.width-8*dock_step(d))/2,d.height-76,8*dock_step(d),64)}
+fn dock_step(d:Display)->i32{(d.width/8).clamp(34,58)}
+fn dock_button(d:Display,i:i32)->Rect{let r=dock(d);rect(r.x+2+i*dock_step(d),r.y+5,dock_step(d)-4,54)}
 fn sidebar(d:Display,i:i32)->Rect{rect(10,70+i*62,54,54).intersect(d.bounds())}
-fn title(k:u8)->&'static[u8]{match k{0=>b"System",1=>b"Files",_=>b"Aether Terminal"}}
+fn title(k:u8)->&'static[u8]{match k{0=>b"System",1=>b"Files",2=>b"Aether Terminal",4=>b"Settings",5=>b"Task Manager",6=>b"KLAREN Chat",_=>b"Notifications"}}
 fn close_button(r:Rect)->Rect{rect(r.x+r.w-34,r.y+6,26,26)}
 fn max_button(r:Rect)->Rect{rect(r.x+r.w-66,r.y+6,26,26)}
 fn min_button(r:Rect)->Rect{rect(r.x+r.w-98,r.y+6,26,26)}
 fn mount_button(r:Rect,i:usize)->Rect{let width=(r.w-24)/5;rect(r.x+12+i as i32*width,r.y+52,width-5,30)}
-fn file_row(r:Rect,i:usize)->Rect{rect(r.x+12,r.y+92+i as i32*34,r.w-24,30)}
-fn shown_rows(r:Rect)->usize{((r.h-158).max(0)/34)as usize}
+fn file_row(r:Rect,i:usize)->Rect{rect(r.x+12,r.y+102+i as i32*34,r.w-24,30)}
+fn shown_rows(r:Rect)->usize{((r.h-168).max(0)/34)as usize}
 fn active(s:&Scene)->Option<usize>{s.windows.iter().rposition(|w|w.visible)}
 fn push(s:&mut Scene,l:Line){
     if s.line_count==s.lines.len(){s.lines.rotate_left(1);s.line_count-=1;s.selected_line=s.selected_line.and_then(|i|i.checked_sub(1));}
@@ -130,12 +104,12 @@ fn push(s:&mut Scene,l:Line){
 fn say(s:&mut Scene,b:&[u8]){push(s,Line::from(b));}
 fn refresh(s:&mut Scene){
     if s.cwd_len==0{s.cwd[0]=b'/';s.cwd_len=1;}
-    s.count=crate::io::list_path(&s.cwd[..s.cwd_len],&mut s.entries).unwrap_or(0);
+    s.count=match crate::io::list_path(&s.cwd[..s.cwd_len],&mut s.entries){Ok(n)=>n,Err(e)=>{s.preview=Line::from(e.as_bytes());0}};
     if s.selected>=s.count{s.selected=usize::MAX;s.preview=Line::EMPTY;}
     s.free=crate::memory::free_count();s.ticks=crate::timer::ticks();
 }
 fn mount(s:&mut Scene,m:usize){
-    s.mount=m;s.cwd.fill(0);s.cwd[..MOUNTS[m].len()].copy_from_slice(MOUNTS[m]);s.cwd_len=MOUNTS[m].len();
+    s.file_first=0;s.mount=m;s.cwd.fill(0);s.cwd[..MOUNTS[m].len()].copy_from_slice(MOUNTS[m]);s.cwd_len=MOUNTS[m].len();
     s.selected=usize::MAX;s.preview=Line::EMPTY;refresh(s);
 }
 fn child(s:&Scene,e:DesktopEntry)->Option<([u8;64],usize)>{
@@ -345,6 +319,7 @@ fn execute(s:&mut Scene){
     command.bytes[..end].make_ascii_lowercase();
     let c=command.bytes();
     if c==b"clear"||c==b"cls"{clear_output(s);}
+    else if let Some(app)=c.strip_prefix(b"open "){match app{b"settings"=>launch(s,4),b"tasks"=>launch(s,5),b"chat"=>launch(s,6),b"notifications"=>launch(s,7),b"files"=>launch(s,1),_=>say(s,b"open settings | tasks | chat | notifications | files")}}
     else if c==b"copyout"{copy_output(s);}
     else if let Some(p)=c.strip_prefix(b"copylog "){copy_report(s,p);}
     else if let Some(p)=c.strip_prefix(b"copy "){shell_copy(s,p);}
@@ -362,13 +337,13 @@ fn execute(s:&mut Scene){
     else if let Some(p)=c.strip_prefix(b"font "){
         match p{b"1"=>s.font=1,b"2"=>s.font=2,b"3"=>s.font=3,_=>say(s,b"Usage: font 1|2|3")}
     }
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");say(s,b"dir [PATH]  cd PATH  pwd  type PATH  echo TEXT");say(s,b"cls ver history doskey /history exit");say(s,b"md rd del ren copy SRC DEST");say(s,b"copyout copylog PID resolution font 1|2|3");say(s,b"tasklist ipconfig");say(s,b"Up/Down history; PgUp/PgDn scroll; Ctrl+Shift+C output");}
-    else if c==b"version"||c==b"ver"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"open settings | tasks | chat | notifications | files");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");say(s,b"dir [PATH]  cd PATH  pwd  type PATH  echo TEXT");say(s,b"cls ver history doskey /history exit");say(s,b"md rd del ren copy SRC DEST");say(s,b"copyout copylog PID resolution font 1|2|3");say(s,b"tasklist ipconfig");say(s,b"Up/Down history; PgUp/PgDn scroll; Ctrl+Shift+C output");}
+    else if c==b"version"||c==b"ver"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 3.0 GOLD");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
     else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 64 MiB / anonymous 32 MiB");}
     else if c==b"net"||c==b"ipconfig"{
         let mut l=Line::from(b"Status: ");let _=l.write_str(core::str::from_utf8(net_label(s)).unwrap_or(""));push(s,l);
-        say(s,if s.net.level>=3{b"IPv4: 10.0.2.15 / E1000E NAT"}else{b"IPv4: not assigned"});
+        if let Some([a,b,c,d])=s.net.ipv4{let mut l=Line::EMPTY;let _=write!(l,"IPv4: {}.{}.{}.{}",a,b,c,d);push(s,l);}else{say(s,b"IPv4: not assigned");}
         say(s,if s.net.dns_failed{b"DNS: failed"}else if s.net.level>=5{b"DNS: A answer"}else{b"DNS: pending"});
     }
     else if c==b"gpu"{
@@ -701,23 +676,22 @@ fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
     d.fill(rect(r.x+8,r.y+40,r.w-16,1),inner,0x3a3835);
     match w.kind{
         0=>{
-            let x=r.x+16;let y=r.y+58;
-            d.text(x,y,b"AETHER KERNEL",2,LIGHT,inner);
-            let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);d.text(x,y+34,l.bytes(),2,TEXT,inner);
-            let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);d.text(x,y+60,l.bytes(),2,TEXT,inner);
-            d.text(x,y+92,b"Ring 3 / VFS / IPC",2,MUTED,inner);
-            d.text(x,y+118,b"Security policy active",2,0x84c69a,inner);
-            d.text(x,y+150,b"GPU: VirtIO 2D / GOP",2,MUTED,inner);
+            desktop::system(s,d,r,inner);
         }
+        4..=7=>desktop::draw(s,d,w,inner),
         1=>{
             for i in 0..5{let b=mount_button(r,i);button(d,b,inner,s.mount==i);d.text(b.x+8,b.y+8,MOUNTS[i],2,if s.mount==i{LIGHT}else{TEXT},inner);}
+            d.text(r.x+22,r.y+88,b"NAME",1,MUTED,inner);
+            if r.w>=464{d.text(r.x+r.w-150,r.y+88,b"TYPE",1,MUTED,inner);d.text(r.x+r.w-114,r.y+88,b"SIZE",1,MUTED,inner);d.text(r.x+r.w-63,r.y+88,b"MODIFIED",1,MUTED,inner);}
             if s.mount==0{
                 for i in 1..5{let b=file_row(r,i-1);button(d,b,inner,false);icon(d,1,b.x+6,b.y-2,inner,GOLD);d.text(b.x+48,b.y+8,MOUNTS[i],2,TEXT,inner);}
             }else{
-                for i in 0..s.count.min(shown_rows(r)){
-                    let e=s.entries[i];let b=file_row(r,i);button(d,b,inner,s.selected==i);
+                let first=s.file_first.min(s.count.saturating_sub(shown_rows(r)));
+                for i in first..(first+shown_rows(r)).min(s.count){
+                    let e=s.entries[i];let b=file_row(r,i-first);button(d,b,inner,s.selected==i);
                     icon(d,if e.kind==4{1}else{4},b.x+4,b.y,inner,GOLD);d.text(b.x+42,b.y+8,&e.name[..e.len],2,TEXT,inner);
                     let mut l=Line::EMPTY;let _=write!(l,"{} B",e.size);
+                    if b.w>=440{d.text(b.x+b.w-137,b.y+8,if e.kind==4{b"DIR"}else{b"FILE"},1,MUTED,inner);let modified=desktop::modified_label(None);d.text(b.x+b.w-22,b.y+8,modified.bytes(),1,MUTED,inner);}
                     if b.w>=330{d.text(b.x+b.w-100,b.y+8,l.bytes(),2,MUTED,inner);}
                 }
                 if s.count==0{d.text(r.x+16,r.y+98,b"No entries",2,MUTED,inner);}
@@ -759,31 +733,30 @@ fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
 }
 fn draw_chrome(s:&Scene,d:Display,clip:Rect){
     d.fill(rect(0,0,d.width,48),clip,0x141418);d.fill(rect(0,47,d.width,1),clip,0x564721);
-    d.text(18,9,b"NULLXES AETHER OS",2,LIGHT,clip);d.text(18,28,b"Rust OS / Composer 2.5",1,MUTED,clip);
+    d.text(18,9,"NULLXES ÆTHER OS".as_bytes(),2,LIGHT,clip);d.text(18,28,b"Rust OS / Composer 3.0 GOLD",1,MUTED,clip);
     let n=net_area(d);icon(d,3,n.x+8,6,clip,net_color(s));d.text(n.x+48,16,net_label(s),2,net_color(s),clip);
     if d.width>=700{for i in 0..4{let b=sidebar(d,i);button(d,b,clip,i==3&&s.net_open);icon(d,i as u8,b.x+11,b.y+10,clip,net_color(s));}}
     panel(d,dock(d),clip,false);
-    for i in 0..4{let b=dock_button(d,i);let on=if i==3{s.net_open}else{s.windows.iter().any(|w|w.kind==i as u8&&w.visible)};
-        button(d,b,clip,on);icon(d,i as u8,b.x+13,b.y+9,clip,net_color(s));
+    for i in 0..8{let b=dock_button(d,i);let on=if i==3{s.net_open}else{s.windows.iter().any(|w|w.kind==i as u8&&w.visible)};
+        button(d,b,clip,on);if i<4{icon(d,i as u8,b.x+4,b.y+9,clip,net_color(s));}else{d.text(b.x+4,b.y+21,[b"SET".as_slice(),b"TASK",b"CHAT",b"NEWS"][(i-4) as usize],1,LIGHT,clip);}
         if on{d.fill(rect(b.x+22,b.y+b.h-5,13,2),clip,GOLD);}
     }
     d.text(12,d.height-18,b"NULLXES GROUP",1,MUTED,clip);
     if s.net_open{
         let r=popup(d);panel(d,r,clip,true);let i=clip.intersect(rect(r.x+10,r.y+8,r.w-20,r.h-16));let x=r.x+14;let y=r.y+12;
         d.text(x,y,b"AETHER NET / DEBUG",2,LIGHT,i);
-        d.text(x,y+32,b"Adapter: E1000E / NAT",2,TEXT,i);
-        d.text(x,y+56,if s.net.level>=3{b"IPv4: 10.0.2.15"}else{b"IPv4: not assigned"},2,TEXT,i);
-        d.text(x,y+80,if s.net.level>=4{b"Gateway: reachable"}else{b"Gateway: pending"},2,net_color(s),i);
+        d.text(x,y+32,if s.net.level>0{b"Ethernet: link up"}else{b"Ethernet: no active link"},2,TEXT,i);
+        let mut ip=Line::EMPTY;if let Some([a,b,c,d])=s.net.ipv4{let _=write!(ip,"IPv4: {}.{}.{}.{}",a,b,c,d);}else{ip=Line::from(b"IPv4: not assigned");}d.text(x,y+56,ip.bytes(),2,TEXT,i);
+        d.text(x,y+80,if s.net.gateway{b"Gateway: ARP confirmed"}else{b"Gateway: pending"},2,net_color(s),i);
         d.text(x,y+104,if s.net.level>=5{b"DNS: A answer"}else if s.net.dns_failed{b"DNS: failed"}else{b"DNS: pending"},2,net_color(s),i);
-        d.text(x,y+136,b"Host Wi-Fi at boot",2,MUTED,i);
-        d.text(x,y+160,if s.wifi_len==0{b"Not provided"}else{&s.wifi[..s.wifi_len]},2,LIGHT,i);
+        d.text(x,y+136,if s.net.ipv4.is_some(){b"DHCP: lease bound"}else{b"DHCP: no active lease"},2,MUTED,i);
+        d.text(x,y+160,b"RTT: N/A",2,LIGHT,i);
         d.text(x,y+190,b"Virtual Ethernet / no radio RSSI",1,MUTED,i);
     }
 }
 fn render(s:&Scene,d:Display,dirty:Rect){
     let clip=dirty.intersect(d.bounds());
-    // Placeholder matte background until the supplied wallpaper arrives.
-    d.fill(d.bounds(),clip,BG);
+    s.desk.image.paint(d,clip,s.desk.wallpaper());
     let focused=active(s);
     for (i,&w) in s.windows.iter().enumerate(){if w.visible{draw_window(s,d,w,clip,Some(i)==focused);}}
     crate::gui::paint(d,clip);
@@ -791,19 +764,6 @@ fn render(s:&Scene,d:Display,dirty:Rect){
     for y in 0..17{d.fill(rect(s.x,s.y+y,(y/2+1).min(10),1),clip,0x09090b);}
     for y in 1..14{d.fill(rect(s.x+1,s.y+y,(y/2).max(1),1),clip,0xffffff);}
     d.present(clip);
-}
-fn focus(s:&mut Scene,i:usize){
-    let w=s.windows[i];for j in i..2{s.windows[j]=s.windows[j+1];}s.windows[2]=w;s.windows[2].visible=true;
-}
-fn launch(s:&mut Scene,k:u8){
-    crate::gui::defocus();
-    if k==3{s.net_open=!s.net_open;if s.net_open{debug::write(b"AETHER NETWORK DEBUG PANEL OPEN\n");}return;}
-    if let Some(i)=s.windows.iter().position(|w|w.kind==k){focus(s,i);}
-}
-fn maximize(s:&mut Scene,d:Display){
-    let w=&mut s.windows[2];
-    if w.maximized{w.r=w.restore;w.maximized=false;}
-    else{w.restore=w.r;w.r=rect(8,54,d.width-16,(d.height-138).max(92));w.maximized=true;}
 }
 pub(crate) fn initialize(){
     let Some(d)=graphics::display()else{return;};let s=unsafe{&mut *SCENE.0.get()};
@@ -815,15 +775,17 @@ pub(crate) fn initialize(){
     s.windows[0].r=rect(left,60,width.min(380),height.min(260));
     s.windows[1].r=rect(right,(d.height-height-86).max(60),width,height);
     s.windows[2].r=rect(right,60,width,height);
+    for w in &mut s.windows[3..]{w.r=rect(right,60,width,(d.height-165).clamp(96,440));}
     s.x=d.width/2;s.y=d.height/2;s.online=true;
     s.shell_cwd[0]=b'/';s.shell_cwd_len=1;
-    s.font=if d.height>=1200{3}else{2};
+    s.font=if d.width<640||d.height<480{1}else if d.height>=1200{3}else{2};
+    s.desk.notify(b"Desktop initialized");
     s.clipboard.initialize();
     (s.wifi,s.wifi_len)=host_wifi();s.net=crate::net::status();refresh(s);
     if s.wifi_len!=0{debug::write(b"AETHER HOST WIFI BOOT LABEL READY\n");}
     say(s,b"NULLXES AETHER / Native shell");say(s,b"Type help and press Enter.");say(s,b"Ctrl+C copy / Ctrl+V paste");say(s,b"Ctrl+Shift+C transcript / PgUp scroll");
     render(s,d,d.bounds());
-    debug::write(b"AETHER WINDOW COMPOSITOR ONLINE\nAETHER COMPOSITOR FIRST FRAME PRESENTED\nAETHER COMPOSER 2.5 ONLINE\n");
+    debug::write(b"AETHER WINDOW COMPOSITOR ONLINE\nAETHER COMPOSITOR FIRST FRAME PRESENTED\nAETHER COMPOSER 3.0 GOLD ONLINE\n");
 }
 pub(crate) fn poll(){
     let Some(d)=graphics::display()else{return;};let s=unsafe{&mut *SCENE.0.get()};if !s.online{return;}
@@ -834,14 +796,14 @@ pub(crate) fn poll(){
     if net!=s.net{s.net=net;add(net_area(d));add(dock(d));if s.net_open{add(popup(d));}debug::write(b"AETHER NETWORK STATUS UI UPDATED\n");}
     let now=crate::timer::ticks();
     if now.wrapping_sub(s.last_refresh)>=100{
-        s.last_refresh=now;let old=s.entries;let old_count=s.count;
+        s.last_refresh=now;desktop::update(s);let old=s.entries;let old_count=s.count;
         if s.mount==4{s.free=crate::memory::free_count();s.ticks=now;}else{refresh(s);}
-        for w in &s.windows{if w.visible&&(w.kind==0||w.kind==1&&(old!=s.entries||old_count!=s.count)){add(w.r);}}
+        for w in &s.windows{if w.visible&&(w.kind==0||w.kind>=5||w.kind==1&&(old!=s.entries||old_count!=s.count)){add(w.r);}}
     }
     for _ in 0..32{
         let Some(e)=crate::input::pop()else{break;};add(cursor(s));
         match e{
-            Event::Key(0x0f)=>{s.clipboard.cancel();crate::gui::defocus();if let Some(i)=(0..2).rev().find(|&i|s.windows[i].visible){focus(s,i);add(d.bounds());}}
+            Event::Key(0x0f)=>{s.clipboard.cancel();crate::gui::defocus();if let Some(i)=(0..active(s).unwrap_or(0)).rev().find(|&i|s.windows[i].visible){focus(s,i);add(d.bounds());}}
             Event::Shortcut(k)=>{
                 if let Some(i)=terminal_focus(s){
                     if k==0x2e{copy_selected(s);}
@@ -852,19 +814,28 @@ pub(crate) fn poll(){
                     add(s.windows[i].r);
                 }
             }
-            Event::Edit(k)=>{s.clipboard.cancel();if let Some(i)=terminal_focus(s){let r=s.windows[i].r;edit_key(s,r,k);add(r);}}
-            Event::ShiftKey(k)=>{s.clipboard.cancel();if !crate::gui::input_key(k){if let Some(i)=terminal_focus(s){if let Some(c)=key_ascii(k,true){let _=insert_input(s,&[c]);}add(s.windows[i].r);}}}
+            Event::Edit(k)=>{s.clipboard.cancel();
+                if let Some(i)=active(s).filter(|&i|s.windows[i].kind==1&&!s.net_open&&!crate::gui::has_focus()){
+                    let rows=shown_rows(s.windows[i].r).max(1);
+                    match k{0x49=>s.file_first=s.file_first.saturating_sub(rows),0x51=>s.file_first=(s.file_first+rows).min(s.count.saturating_sub(rows)),_=>{}}
+                    add(s.windows[i].r);
+                }
+                if let Some(i)=terminal_focus(s){let r=s.windows[i].r;edit_key(s,r,k);add(r);}}
+            Event::ShiftKey(k)=>{s.clipboard.cancel();if !s.net_open&&active(s).is_some_and(|i|s.windows[i].kind==6)&&!crate::gui::has_focus(){desktop::chat_key(s,k,true);add(d.bounds());continue;}if !crate::gui::input_key(k){if let Some(i)=terminal_focus(s){if let Some(c)=key_ascii(k,true){let _=insert_input(s,&[c]);}add(s.windows[i].r);}}}
             Event::Key(k)=>{
                 s.clipboard.cancel();
                 if k==1&&s.net_open{s.net_open=false;add(d.bounds());}
                 else if k==0x3b{launch(s,0);add(d.bounds());}
                 else if k==0x3c{launch(s,1);add(d.bounds());}
                 else if k==0x3d{launch(s,2);add(d.bounds());}
+                else if (0x3f..=0x42).contains(&k){launch(s,4+k-0x3f);add(d.bounds());}
                 else if k==0x3e{launch(s,3);add(d.bounds());}
+                else if s.net_open{}
                 else if crate::gui::input_key(k){}
                 else if let Some(i)=active(s){
-                    if s.windows[i].kind==2{
-                        if k==0x1c{execute(s);if !s.windows[i].visible{add(d.bounds());}else{for w in &s.windows{if w.visible&&(w.kind==1||w.kind==2){add(w.r);}}}}
+                    if s.windows[i].kind==6{desktop::chat_key(s,k,false);add(s.windows[i].r);}
+                    else if s.windows[i].kind==2{
+                        if k==0x1c{execute(s);add(d.bounds());}
                         else if k==1{clear_input(s);s.selected_line=None;s.scroll=0;}
                         else if k==0x0e{
                             if s.select_input{clear_input(s);}else if s.caret>0{
@@ -882,28 +853,29 @@ pub(crate) fn poll(){
                     s.clipboard.cancel();
                     s.drag=false;let mut hit=false;
                     if net_area(d).contains(s.x,s.y){launch(s,3);hit=true;}
-                    else{for k in 0..4{if dock_button(d,k).contains(s.x,s.y)||(d.width>=700&&sidebar(d,k).contains(s.x,s.y)){launch(s,k as u8);hit=true;break;}}}
+                    else{for k in 0..8{if dock_button(d,k).contains(s.x,s.y)||(k<4&&d.width>=700&&sidebar(d,k).contains(s.x,s.y)){launch(s,k as u8);hit=true;break;}}}
                     if hit{add(d.bounds());}
                     else if s.net_open&&popup(d).contains(s.x,s.y){}
                     else if crate::gui::click(d,s.x,s.y){add(d.bounds());}
                     else if let Some(i)=s.windows.iter().rposition(|w|w.visible&&w.r.contains(s.x,s.y)){
-                        focus(s,i);let w=s.windows[2];let r=w.r;add(d.bounds());
-                        if close_button(r).contains(s.x,s.y)||min_button(r).contains(s.x,s.y){s.windows[2].visible=false;}
+                        focus(s,i);let w=s.windows[6];let r=w.r;add(d.bounds());
+                        if close_button(r).contains(s.x,s.y)||min_button(r).contains(s.x,s.y){s.windows[6].visible=false;}
                         else if max_button(r).contains(s.x,s.y){maximize(s,d);}
                         else if s.y<r.y+40&&!w.maximized{s.drag=true;}
+                        else if w.kind>=4{desktop::click(s,w);}
                         else if w.kind==2{ s.selected_line=selected_at(s,r,s.y);s.select_input=false; }
                         else if w.kind==1{
                             if rect(r.x+r.w-44,r.y+r.h-54,32,24).contains(s.x,s.y){up(s);}
                             else if let Some(m)=(0..5).find(|&m|mount_button(r,m).contains(s.x,s.y)){mount(s,m);}
                             else if s.mount==0{if let Some(j)=(0..4).find(|&j|file_row(r,j).contains(s.x,s.y)){mount(s,j+1);}}
-                            else if let Some(j)=(0..s.count.min(shown_rows(r))).find(|&j|file_row(r,j).contains(s.x,s.y)){preview(s,j);}
+                            else if let Some(j)=(0..s.count.min(shown_rows(r))).find(|&j|file_row(r,j).contains(s.x,s.y)){let first=s.file_first.min(s.count.saturating_sub(shown_rows(r)));preview(s,first+j);}
                         }
                     }
                 }
                 if b&2!=0&&s.buttons&2==0{if let Some(i)=terminal_focus(s){if s.windows[i].r.contains(s.x,s.y){if let Some(v)=s.clipboard.paste(now){append_clip(s,v);}add(s.windows[i].r);}}}
                 if b&1==0{s.drag=false;}
                 if s.drag&&s.buttons&1!=0{
-                    let r=&mut s.windows[2].r;let before=*r;
+                    let r=&mut s.windows[6].r;let before=*r;
                     r.x=(r.x+s.x-old.0).clamp(0,(d.width-r.w).max(0));
                     r.y=(r.y+s.y-old.1).clamp(49,(d.height-r.h-76).max(49));
                     add(rect(before.x,before.y,before.w+5,before.h+7));add(rect(r.x,r.y,r.w+5,r.h+7));

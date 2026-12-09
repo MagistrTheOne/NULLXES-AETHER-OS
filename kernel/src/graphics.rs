@@ -78,8 +78,8 @@ impl Display {
         crate::gpu::present(pixels,self.width as usize,self.height as usize,r);
     }
     pub(crate) fn text(self,x:i32,y:i32,bytes:&[u8],scale:i32,color:u32,clip:Rect){
-        for (i,&b) in bytes.iter().enumerate() {
-            let glyph=glyph(b);
+        for (i,ch) in bytes.utf8_chunks().flat_map(|part|part.valid().chars().chain((!part.invalid().is_empty()).then_some('�'))).enumerate() {
+            let glyph=match ch {'—'=>[0,0,0,31,0,0,0],'Æ'=>[15,20,20,31,20,20,23],ch if ch.is_ascii()=>glyph(ch as u8),_=>[31,17,21,17,21,17,31]};
             for (row,&bits) in glyph.iter().enumerate() {
                 for col in 0..5 {
                     if bits&(1<<(4-col))!=0 {

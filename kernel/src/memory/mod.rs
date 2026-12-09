@@ -281,3 +281,11 @@ pub(crate) fn free_count() -> u64 {
     let _lock = PMM_LOCK.lock();
     unsafe { (*PMM.0.get()).free }
 }
+
+/// Counts within the bounded allocator address window, including its holes.
+pub(crate) fn desktop_counts() -> Option<(u64,u64,u64)> {
+    let _lock = PMM_LOCK.lock();
+    // The PMM lock excludes mutations until all three counters have been copied.
+    let state = unsafe { &*PMM.0.get() };
+    state.initialized.then_some((state.managed,state.free,FRAME_COUNT as u64-state.managed))
+}

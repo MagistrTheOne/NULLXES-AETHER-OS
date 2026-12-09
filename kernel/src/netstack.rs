@@ -93,6 +93,10 @@ impl Stack{
             if self.dns_ok {5} else if self.icmp_ok {4} else {3}
         }else if self.gw.is_some(){2}else{1}
     }
+    pub(crate) fn lease_address(&self, now:u64)->Option<[u8;4]> {
+        (self.lease==Lease::Bound&&!due(now,self.lease_end)).then_some(LOCAL)
+    }
+    pub(crate) fn gateway_confirmed(&self)->bool { self.gw.is_some() }
     pub(crate) fn dns_failed(&self)->bool{self.dns_done&&!self.dns_ok}
     fn deny(&mut self)->bool{
         self.drops=self.drops.saturating_add(1);

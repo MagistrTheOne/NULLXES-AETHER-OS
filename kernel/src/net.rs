@@ -174,12 +174,12 @@ pub(crate) fn poll(){
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(crate) struct Status{pub level:u8,pub dns_failed:bool}
+pub(crate) struct Status{pub level:u8,pub dns_failed:bool,pub ipv4:Option<[u8;4]>,pub gateway:bool}
 pub(crate) fn status()->Status{
     let _guard=IrqGuard::new();
-    let Some(n)=(unsafe{&*NIC.0.get()}).as_ref()else{return Status{level:0,dns_failed:false};};
-    if !n.online||!n.link||reg(n.base,8)&2==0{return Status{level:0,dns_failed:false};}
-    Status{level:n.stack.status(crate::timer::ticks()),dns_failed:n.stack.dns_failed()}
+    let Some(n)=(unsafe{&*NIC.0.get()}).as_ref()else{return Status{level:0,dns_failed:false,ipv4:None,gateway:false};};
+    if !n.online||!n.link||reg(n.base,8)&2==0{return Status{level:0,dns_failed:false,ipv4:None,gateway:false};}
+    Status{level:n.stack.status(crate::timer::ticks()),dns_failed:n.stack.dns_failed(),ipv4:n.stack.lease_address(crate::timer::ticks()),gateway:n.stack.gateway_confirmed()}
 }
 
 
