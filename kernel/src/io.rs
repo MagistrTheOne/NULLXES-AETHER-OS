@@ -547,3 +547,36 @@ pub(crate) fn desktop_write(path:&[u8],data:&[u8])->Result<(),i64>{
         _=>Err(-21),
     }
 }
+
+
+// Trusted shell calls with interrupts disabled across spawn and publication.
+// The prompt is a private RAMFS file, never a global writable mailbox.
+fn ai_path(pid:u64,out:&mut[u8;32])->usize{
+    let prefix=b"/tmp/ai";
+    out[..prefix.len()].copy_from_slice(prefix);
+    let mut digits=[0u8;20];let mut n=pid;let mut i=digits.len();
+    loop{i-=1;digits[i]=b'0'+(n%10)as u8;n/=10;if n==0{break;}}
+    let end=prefix.len()+digits.len()-i;
+    out[prefix.len()..end].copy_from_slice(&digits[i..]);end
+}
+pub(crate) fn stage_ai_prompt(pid:u64,gpu:bool,prompt:&[u8])->Result<(),i64>{
+    let _g=scheduler::IrqGuard::new();
+    if pid==0||prompt.is_empty()||prompt.len()>88{return Err(EINVAL);}
+    let mut path=[0;32];let n=ai_path(pid,&mut path);
+    let s=state();let i=s.create(&path[..n],pid,false)?;
+    s.nodes[i].mode=0o400;
+    if let Kind::Ram{len,bytes}=&mut s.nodes[i].kind{
+        bytes[0]=u8::from(gpu);bytes[1..1+prompt.len()].copy_from_slice(prompt);
+        *len=1+prompt.len();Ok(())
+    }else{Err(EINVAL)}
+}
+pub(crate) fn release_ai_prompt(pid:u64){
+    let _g=scheduler::IrqGuard::new();
+    let mut path=[0;32];let n=ai_path(pid,&mut path);
+    let s=state();
+    if let Some((m,name))=resolve(&path[..n]){
+        if let Some(i)=s.find(m,name){
+            if s.nodes[i].owner==pid{let _=s.mutate(0,17,&path[..n],b"",0);}
+        }
+    }
+}
