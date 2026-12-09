@@ -2,7 +2,10 @@
 //! COM2; no unsolicited clipboard reads or command execution.
 use crate::drivers::{inb,outb};
 const PORT:u16=0x2f8;
-const CAP:usize=96;
+const CAP:usize=192;
+pub(crate) const COPY_CAP:usize=4096;
+const TX_CAP:usize=2*COPY_CAP+32;
+const RX_CAP:usize=2*CAP+24;
 #[derive(Clone,Copy)]
 pub(crate) struct Text{pub bytes:[u8;CAP],pub len:usize}
 impl Text{
@@ -17,12 +20,12 @@ impl Text{
 }
 pub(crate) struct Clipboard{
     local:Text,online:bool,seq:u64,pending:Option<(u64,u64)>,
-    tx:[u8;256],tx_at:usize,tx_len:usize,rx:[u8;224],rx_len:usize,discard:bool,
+    tx:[u8;TX_CAP],tx_at:usize,tx_len:usize,rx:[u8;RX_CAP],rx_len:usize,discard:bool,
 }
 impl Clipboard{
     pub(crate) const fn new()->Self{
         Self{local:Text::EMPTY,online:false,seq:0,pending:None,
-            tx:[0;256],tx_at:0,tx_len:0,rx:[0;224],rx_len:0,discard:false}
+            tx:[0;TX_CAP],tx_at:0,tx_len:0,rx:[0;RX_CAP],rx_len:0,discard:false}
     }
     pub(crate) fn initialize(&mut self){
         outb(PORT+7,0x55);if inb(PORT+7)!=0x55{return;}
@@ -44,14 +47,23 @@ impl Clipboard{
         self.tx_len+=frame.len();true
     }
     pub(crate) fn cancel(&mut self){self.pending=None;}
-    pub(crate) fn copy(&mut self,src:&[u8]){
-        self.cancel();self.local=Text::from(src);
-        let mut frame=[0u8;195];frame[..2].copy_from_slice(b"C ");
-        for (i,&v) in self.local.bytes[..self.local.len].iter().enumerate(){
-            frame[2+i*2]=hex(v>>4);frame[3+i*2]=hex(v&15);
+    // Host transmission is explicit. Local fallback remains a single
+    // printable command line; multiline output is never executed as input.
+    pub(crate) fn copy(&mut self,src:&[u8])->bool{
+        self.cancel();
+        if src.is_empty()||src.len()>COPY_CAP||src.iter().any(|&v|v!=b'\n'&&!(32..=126).contains(&v)){return false;}
+        self.local=Text::from(src);
+        if !self.online{return false;}
+        if self.tx_at!=0{
+            self.tx.copy_within(self.tx_at..self.tx_len,0);
+            self.tx_len-=self.tx_at;self.tx_at=0;
         }
-        let end=2+self.local.len*2;frame[end]=b'\n';
-        let _=self.enqueue(&frame[..=end]);
+        let size=3+2*src.len();
+        if size>self.tx.len()-self.tx_len{return false;}
+        let start=self.tx_len;
+        self.tx[start..start+2].copy_from_slice(b"C ");
+        for (i,&v) in src.iter().enumerate(){self.tx[start+2+i*2]=hex(v>>4);self.tx[start+3+i*2]=hex(v&15);}
+        self.tx[start+size-1]=b'\n';self.tx_len+=size;true
     }
     pub(crate) fn paste(&mut self,now:u64)->Option<Text>{
         self.cancel();
