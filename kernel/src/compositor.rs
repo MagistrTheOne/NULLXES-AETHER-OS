@@ -79,8 +79,18 @@ impl Damage{
         if self.len==DIRTY_CAP{self.overflow=true;self.full();return;}
         self.regions[self.len]=r;self.len+=1;
     }
-    fn window(&mut self,s:&Scene,kind:u8){
-        if let Some(w)=s.windows.iter().find(|w|w.visible&&w.kind==kind){self.add(painted(w.r));}
+    fn content(&mut self,s:&Scene,kind:u8){
+        if let Some(w)=s.windows.iter().find(|w|w.visible&&w.kind==kind){
+            let r=w.r;self.add(rect(r.x+8,r.y+41,r.w-16,r.h-49));
+        }
+    }
+    fn terminal(&mut self,s:&Scene,old:&TermView,new:&TermView){
+        if old==new{return;}
+        if old.revision!=new.revision||old.font!=new.font||old.line!=new.line||old.scroll!=new.scroll{
+            self.content(s,2);
+        }else if let Some(w)=s.windows.iter().find(|w|w.visible&&w.kind==2){
+            let r=w.r;self.add(rect(r.x+8,r.y+r.h-36,r.w-16,28));
+        }
     }
 }
 #[derive(Clone,Copy)]
@@ -944,9 +954,9 @@ pub(crate) fn poll(){
 
         desktop::update(s);
         if s.mount!=0&&s.mount!=4&&s.windows.iter().any(|w|w.visible&&w.kind==1){refresh(s);}
-        if old_second!=s.ticks/100||s.desk.telemetry.system_changed(old){damage.window(s,0);}
-        if s.desk.telemetry.tasks_changed(old){damage.window(s,5);}
-        if s.desk.busy()&&old_second!=s.ticks/100{damage.window(s,6);}
+        if old_second!=s.ticks/100||s.desk.telemetry.system_changed(old){damage.content(s,0);}
+        if s.desk.telemetry.tasks_changed(old){damage.content(s,5);}
+        if s.desk.busy()&&old_second!=s.ticks/100{damage.content(s,6);}
     }
     for _ in 0..32{
         let Some(e)=crate::input::pop()else{break;};
@@ -1042,10 +1052,10 @@ pub(crate) fn poll(){
     if old_net_open!=s.net_open{
         damage.add(painted(popup(d)));damage.add(dock_button(d,3));if d.width>=700{damage.add(sidebar(d,3));}
     }
-    if old_term!=TermView::get(s){damage.window(s,2);}
-    if old_file!=FileView::get(s){damage.window(s,1);}
-    if old_chat!=s.desk.chat_view(){damage.window(s,6);}
-    if old_notices!=s.desk.notice_rev{damage.window(s,7);}
+    damage.terminal(s,&old_term,&TermView::get(s));
+    if old_file!=FileView::get(s){damage.content(s,1);}
+    if old_chat!=s.desk.chat_view(){damage.content(s,6);}
+    if old_notices!=s.desk.notice_rev{damage.content(s,7);}
     if old_wallpaper!=s.desk.wallpaper_rev{damage.full();}
     let new_cursor=cursor(s);if !same_rect(old_cursor,new_cursor){damage.add(old_cursor);damage.add(new_cursor);}
     update_surfaces(s,d,&mut damage);
