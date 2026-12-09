@@ -587,7 +587,7 @@ impl Encoder{
         let words=text.len().div_ceil(4);
         self.header(1,4,5+words)?;
         // Shader handle, stage, total text length, token capacity, local memory.
-        for v in [handle,COMPUTE_STAGE,text.len()as u32,256,0]{self.word(v)?;}
+        for v in [handle,COMPUTE_STAGE,text.len()as u32,if text.len()>800{1024}else{256},0]{self.word(v)?;}
         self.bytes[self.len..self.len+text.len()].copy_from_slice(text);
         self.len+=words*4;Ok(())
     }
