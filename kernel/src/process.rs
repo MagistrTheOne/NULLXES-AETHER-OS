@@ -2,7 +2,7 @@
 use core::{arch::global_asm, cell::UnsafeCell, ptr};
 use crate::{debug, elf, memory::{self, vmm::{Mapper, AddressSpace}}, scheduler};
 
-struct Owned { space: AddressSpace, pid: u64, kind: u8 }
+struct Owned { space: AddressSpace, pid: u64, kind: u8, ai_gpu: Option<bool> }
 struct Manager {
     mapper: Option<Mapper>, slots: [Option<Owned>; scheduler::MAX],
     next_pid: u64, started: bool, reported: bool, workers: u8, faults: u8,
@@ -41,7 +41,7 @@ fn spawn(m: &mut Manager, path: &[u8], kind: u8) -> Result<u64, &'static str> {
         Err(e) => { mapper.destroy_space(app.space)?; return Err(e); }
     };
     assert!(m.slots[id].is_none());
-    m.slots[id] = Some(Owned { space: app.space, pid, kind });
+    m.slots[id] = Some(Owned { space: app.space, pid, kind, ai_gpu:None });
     crate::security::grant(id, kind == 1);
     if kind == 1 { crate::io::attach_boot_pipe(id, pid == 1)?; }
     Ok(pid)
@@ -131,7 +131,7 @@ pub(crate) fn spawn_disk(path:&[u8])->Result<u64,&'static str>{
             Ok(id)=>id,Err(e)=>{mapper.destroy_space(app.space)?;return Err(e);}
         };
         assert!(m.slots[id].is_none());
-        m.slots[id]=Some(Owned{space:app.space,pid,kind:3});
+        m.slots[id]=Some(Owned{space:app.space,pid,kind:3,ai_gpu:None});
         crate::security::grant_app(id);
         debug::write(b"AETHER DISK ELF PROCESS LAUNCHED\n");
         Ok(pid)
@@ -171,4 +171,28 @@ pub(crate) fn spawn_ai(prompt:&[u8],gpu:bool)->Result<u64,&'static str>{
         let _=terminate(pid);return Err("AI prompt staging failed");
     }
     Ok(pid)
+}
+
+
+pub(crate) fn spawn_ai_session(prompt:&[u8],gpu:bool)->Result<u64,&'static str>{
+    let _g=scheduler::IrqGuard::new();
+    if prompt.is_empty()||prompt.len()>88{return Err("AI prompt length");}
+    let pid=spawn_disk(b"/disk/apps/KLAREN3.ELF")?;
+    let id=scheduler::slot_for_pid(pid).ok_or("session slot missing")?;
+    if crate::io::stage_ai_prompt(pid,gpu,prompt).is_err(){
+        let _=terminate(pid);return Err("AI prompt staging failed");
+    }
+    let m=unsafe{&mut*MANAGER.0.get()};
+    m.slots[id].as_mut().ok_or("session owner missing")?.ai_gpu=Some(gpu);
+    debug::write(b"AETHER AI SESSION CREATED\n");Ok(pid)
+}
+pub(crate) fn send_ai_session(pid:u64,prompt:&[u8])->Result<(),&'static str>{
+    let _g=scheduler::IrqGuard::new();
+    if prompt.is_empty()||prompt.len()>88{return Err("AI prompt length");}
+    let id=scheduler::slot_for_pid(pid).ok_or("session PID not found")?;
+    let m=unsafe{&*MANAGER.0.get()};
+    let p=m.slots[id].as_ref().filter(|p|p.pid==pid&&p.kind==3).ok_or("session owner missing")?;
+    let gpu=p.ai_gpu.ok_or("not a V3 AI session")?;
+    crate::io::stage_ai_prompt(pid,gpu,prompt).map_err(|_|"AI request pending or RAMFS full")?;
+    debug::write(b"AETHER AI SESSION REQUEST QUEUED\n");Ok(())
 }
