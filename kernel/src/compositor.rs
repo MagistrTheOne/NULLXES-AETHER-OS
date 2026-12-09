@@ -286,6 +286,35 @@ fn shell_dir(s:&mut Scene,arg:&[u8]){
         Err(e)=>say(s,e.as_bytes()),
     }
 }
+fn shell_copy(s:&mut Scene,arg:&[u8]){
+    let Some(i)=arg.iter().position(|&b|b==b' ')else{say(s,b"Usage: copy SOURCE DEST");return;};
+    let (Some(src),Some(dst))=(shell_path(s,&arg[..i]),shell_path(s,&arg[i+1..]))else{say(s,b"Invalid path");return;};
+    if src.bytes()==dst.bytes(){say(s,b"Source and destination are identical");return;}
+    let mut b=[0u8;4097];
+    let Some(n)=crate::io::desktop_read(src.bytes(),&mut b)else{say(s,b"Source file unavailable");return;};
+    if n>4096{say(s,b"Copy limit: 4096 bytes");return;}
+    // New destination only, under writable /tmp. Never overwrite an
+    // existing file or mutate persistent disk.
+    let result=crate::io::desktop_mutate(100,dst.bytes(),b"",0);
+    if let Err(e)=result{let mut l=Line::EMPTY;let _=write!(l,"Copy errno {}",e);push(s,l);return;}
+    if let Err(e)=crate::io::desktop_write(dst.bytes(),&b[..n]){
+        let _=crate::io::desktop_mutate(17,dst.bytes(),b"",0);
+        let mut l=Line::EMPTY;let _=write!(l,"Copy errno {}",e);push(s,l);return;
+    }
+    let mut l=Line::EMPTY;let _=write!(l,"Copied {} bytes",n);push(s,l);refresh(s);
+}
+fn copy_report(s:&mut Scene,p:&[u8]){
+    let Some(pid)=core::str::from_utf8(p).ok().and_then(|v|v.parse::<u64>().ok())else{say(s,b"Invalid PID");return;};
+    let mut path=Line::EMPTY;let _=write!(path,"/tmp/klr{}.txt",pid);
+    let mut b=[0u8;crate::clipboard::COPY_CAP];
+    match crate::io::desktop_read(path.bytes(),&mut b){
+        Some(n) if n!=0=>{
+            let ok=s.clipboard.copy(&b[..n]);
+            say(s,if ok{b"AI report queued to Windows clipboard"}else{b"Clipboard bridge unavailable / busy"});
+        }
+        _=>say(s,b"Report not found / runtime not finished"),
+    }
+}
 fn shell_type(s:&mut Scene,arg:&[u8]){
     let Some(p)=shell_path(s,arg)else{say(s,b"Invalid path");return;};
     let mut b=[0u8;4096];
@@ -317,6 +346,8 @@ fn execute(s:&mut Scene){
     let c=command.bytes();
     if c==b"clear"||c==b"cls"{clear_output(s);}
     else if c==b"copyout"{copy_output(s);}
+    else if let Some(p)=c.strip_prefix(b"copylog "){copy_report(s,p);}
+    else if let Some(p)=c.strip_prefix(b"copy "){shell_copy(s,p);}
     else if c==b"history"||c==b"doskey /history"{
         for i in 0..s.history_len{let l=s.history[i];push(s,l);}
     }
@@ -331,11 +362,11 @@ fn execute(s:&mut Scene){
     else if let Some(p)=c.strip_prefix(b"font "){
         match p{b"1"=>s.font=1,b"2"=>s.font=2,b"3"=>s.font=3,_=>say(s,b"Usage: font 1|2|3")}
     }
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");say(s,b"dir [PATH]  cd PATH  pwd  type PATH  echo TEXT");say(s,b"cls ver history doskey /history exit");say(s,b"md rd del ren copyout resolution font 1|2|3");say(s,b"Up/Down history; PgUp/PgDn scroll; Ctrl+Shift+C output");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");say(s,b"dir [PATH]  cd PATH  pwd  type PATH  echo TEXT");say(s,b"cls ver history doskey /history exit");say(s,b"md rd del ren copy SRC DEST");say(s,b"copyout copylog PID resolution font 1|2|3");say(s,b"tasklist ipconfig");say(s,b"Up/Down history; PgUp/PgDn scroll; Ctrl+Shift+C output");}
     else if c==b"version"||c==b"ver"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
     else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 64 MiB / anonymous 32 MiB");}
-    else if c==b"net"{
+    else if c==b"net"||c==b"ipconfig"{
         let mut l=Line::from(b"Status: ");let _=l.write_str(core::str::from_utf8(net_label(s)).unwrap_or(""));push(s,l);
         say(s,if s.net.level>=3{b"IPv4: 10.0.2.15 / E1000E NAT"}else{b"IPv4: not assigned"});
         say(s,if s.net.dns_failed{b"DNS: failed"}else if s.net.level>=5{b"DNS: A answer"}else{b"DNS: pending"});
@@ -599,7 +630,7 @@ fn execute(s:&mut Scene){
         let Some(path)=shell_path(s,p)else{say(s,b"Invalid path");return;};
         match crate::process::spawn_disk(path.bytes()){Ok(pid)=>{let mut l=Line::EMPTY;let _=write!(l,"Started PID {}",pid);push(s,l);},Err(e)=>say(s,e.as_bytes())}
     }
-    else if c==b"ps"{
+    else if c==b"ps"||c==b"tasklist"{
         let mut entries=[crate::scheduler::ProcessInfo{pid:0,state:0,ticks:0};crate::scheduler::MAX];
         let n=crate::scheduler::snapshot(&mut entries);
         if n==0{say(s,b"No user processes");}
@@ -776,7 +807,10 @@ fn maximize(s:&mut Scene,d:Display){
 }
 pub(crate) fn initialize(){
     let Some(d)=graphics::display()else{return;};let s=unsafe{&mut *SCENE.0.get()};
-    let left=if d.width>=700{78}else{8};let width=(d.width-left-16).min(820);let height=((d.height-160)/2).max(96).min(560);
+    let left=if d.width>=700{78}else{8};
+    let available=d.width-left-16;
+    let width=if d.width>=1000{(available-396).max(480).min(820).min(available)}else{available.min(820)};
+    let height=((d.height-160)/2).max(96).min(560);
     let right=(d.width-width-16).max(left);
     s.windows[0].r=rect(left,60,width.min(380),height.min(260));
     s.windows[1].r=rect(right,(d.height-height-86).max(60),width,height);
@@ -787,7 +821,7 @@ pub(crate) fn initialize(){
     s.clipboard.initialize();
     (s.wifi,s.wifi_len)=host_wifi();s.net=crate::net::status();refresh(s);
     if s.wifi_len!=0{debug::write(b"AETHER HOST WIFI BOOT LABEL READY\n");}
-    say(s,b"NULLXES AETHER / Native shell");say(s,b"Type help and press Enter.");say(s,b"Ctrl+C copy / Ctrl+V paste");say(s,b"Ctrl+Shift+C transcript / PgUp history");
+    say(s,b"NULLXES AETHER / Native shell");say(s,b"Type help and press Enter.");say(s,b"Ctrl+C copy / Ctrl+V paste");say(s,b"Ctrl+Shift+C transcript / PgUp scroll");
     render(s,d,d.bounds());
     debug::write(b"AETHER WINDOW COMPOSITOR ONLINE\nAETHER COMPOSITOR FIRST FRAME PRESENTED\nAETHER COMPOSER 2.5 ONLINE\n");
 }
