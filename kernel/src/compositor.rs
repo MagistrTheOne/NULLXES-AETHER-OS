@@ -171,10 +171,10 @@ fn execute(s:&mut Scene){
     s.command_len=0;refresh(s);
     let c=command.bytes();
     if c==b"clear"{s.lines=[Line::EMPTY;12];s.line_count=0;}
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"klaren  klrlog PID");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");}
     else if c==b"version"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
-    else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 16 MiB / anonymous 8 MiB");}
+    else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 32 MiB / anonymous 16 MiB");}
     else if c==b"net"{
         let mut l=Line::from(b"Status: ");let _=l.write_str(core::str::from_utf8(net_label(s)).unwrap_or(""));push(s,l);
         say(s,if s.net.level>=3{b"IPv4: 10.0.2.15 / E1000E NAT"}else{b"IPv4: not assigned"});
@@ -373,6 +373,17 @@ fn execute(s:&mut Scene){
     }
     else if let Some(p)=c.strip_prefix(b"cat "){
         let mut b=[0;96];match crate::io::desktop_read(p,&mut b){Some(n)=>{say(s,&b[..n]);if p.starts_with(b"/disk/"){debug::write(b"AETHER TERMINAL DISK FILE READ\n");}},None=>say(s,b"File not found / access denied")}
+    }
+    else if c.starts_with(b"ask ")||c.starts_with(b"askgpu "){
+        let gpu=c.starts_with(b"askgpu ");
+        let prompt=if gpu{&c[7..]}else{&c[4..]};
+        match crate::process::spawn_ai(prompt,gpu){
+            Ok(pid)=>{
+                let mut l=Line::EMPTY;let _=write!(l,"KLAREN V2 PID {} {}",pid,if gpu{"GPU"}else{"CPU"});push(s,l);
+                let mut l=Line::EMPTY;let _=write!(l,"Read report: klrlog {}",pid);push(s,l);
+            }
+            Err(e)=>say(s,e.as_bytes()),
+        }
     }
     else if c==b"klaren"{
         match crate::process::spawn_disk(b"/disk/apps/KLAREN.ELF"){
