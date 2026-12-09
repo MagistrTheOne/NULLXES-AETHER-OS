@@ -172,6 +172,6 @@ impl Engine{
         Ok(())
     }
     pub(crate) fn linear(&mut self,w:&[i32],x:&[i32],out:&mut[i32])->R<()>{
-        self.matmul(w,x,out,out.len(),x.len(),1)
+        let rows=out.len();self.matmul(w,x,out,rows,x.len(),1)
     }
 }
