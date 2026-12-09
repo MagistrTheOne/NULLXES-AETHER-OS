@@ -55,8 +55,9 @@ impl Desktop {
 
 pub(super) fn system(s:&Scene,d:Display,r:Rect,clip:Rect) {
     let mut row=0;
-    let mut line=|args:fmt::Arguments|{let mut buf=Line::EMPTY;let _=buf.write_fmt(args);
-        d.text(r.x+14,r.y+54+row*21,buf.bytes(),1,TEXT,clip);row+=1;};
+    let mut line=|args:fmt::Arguments|{let y=r.y+54+row*21;row+=1;
+        if !overlaps(rect(r.x+14,y,r.w-22,7),clip){return;}
+        let mut buf=Line::EMPTY;let _=buf.write_fmt(args);d.text(r.x+14,y,buf.bytes(),1,TEXT,clip);};
     line(format_args!("Kernel {} / uptime {} s",env!("CARGO_PKG_VERSION"),s.ticks/100));
     if let Some((managed,free,reserved))=s.desk.telemetry.memory{
         line(format_args!("Managed {} MiB / free {} MiB",managed/256,free/256));
@@ -80,6 +81,7 @@ pub(super) fn draw(s:&Scene,d:Display,w:Window,clip:Rect) {
             d.text(x,y,b"PID       STATE       CPU TICKS",1,LIGHT,clip);
             if n==0{d.text(x,y+20,b"No user processes",2,MUTED,clip);}
             for (i,p) in rows[..n].iter().enumerate(){
+                if !overlaps(rect(x,y+20+i as i32*16,r.w-24,7),clip){continue;}
                 let mut l=Line::EMPTY;let _=write!(l,"{:<9} {:<11} {}",p.pid,match p.state{1=>"ready",2=>"running",3=>"sleep",4=>"blocked",5=>"exited",_=>"unknown"},p.ticks);
                 d.text(x,y+20+i as i32*16,l.bytes(),1,TEXT,clip);
             }
@@ -127,7 +129,7 @@ pub(super) fn chat_key(s:&mut Scene,k:u8,shift:bool){
 pub(super) fn update(s:&mut Scene){
     let a=&mut s.desk;
     if a.pid==0{return;}
-    if matches!(a.phase,Phase::Loading|Phase::Processing|Phase::Generating){
+    if matches!(a.phase,Phase::Loading|Phase::Processing|Phase::Generating|Phase::Error){
     let mut path=Line::EMPTY;let _=write!(path,"/tmp/klr{}.txt",a.pid);
     let mut buf=[0;2048];
     if let Some(n)=crate::io::desktop_read(path.bytes(),&mut buf){
