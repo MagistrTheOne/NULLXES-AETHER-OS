@@ -19,6 +19,12 @@ struct Global(UnsafeCell<Option<Disk>>);
 // Single BSP, all commands serialized with IF=0.
 unsafe impl Sync for Global {}
 static DISK: Global = Global(UnsafeCell::new(None));
+// Boot media is read-only for the guest. The host must not modify the backing
+// image while QEMU is running. Direct-mapped sector cache, no dirty entries.
+#[derive(Clone,Copy)]
+struct CacheEntry{lba:u64,bytes:[u8;SECTOR]}
+struct Cache(UnsafeCell<[CacheEntry;64]>);unsafe impl Sync for Cache{}
+static CACHE:Cache=Cache(UnsafeCell::new([CacheEntry{lba:u64::MAX,bytes:[0;SECTOR]};64]));
 
 fn reg(base: u64, offset: u64) -> u32 {
     unsafe { ptr::read_volatile((base+offset) as *const u32) }
@@ -161,7 +167,11 @@ pub(crate) fn read_sector(lba: u64, output: &mut [u8;SECTOR]) -> Result<(), &'st
     let _guard = IrqGuard::new();
     let disk = unsafe { &mut *DISK.0.get() }.as_mut().ok_or("no block device")?;
     if lba >= disk.sectors { return Err("LBA out of range"); }
-    disk.command(0x25,lba,output)
+    if !disk.online{return Err("AHCI offline");}
+    let cache=unsafe{&mut *CACHE.0.get()};let at=(lba%cache.len()as u64)as usize;
+    if cache[at].lba==lba{*output=cache[at].bytes;return Ok(());}
+    disk.command(0x25,lba,output)?;
+    cache[at]=CacheEntry{lba,bytes:*output};Ok(())
 }
 fn number(mut n: u64) {
     let mut buf = [0u8;20]; let mut i = buf.len();

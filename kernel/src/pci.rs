@@ -130,3 +130,15 @@ pub(crate) fn find(vendor: u16, device: u16) -> Option<Device> {
     }
     None
 }
+
+/// Optional class discovery without changing BAR assignments.
+pub(crate) fn find_class(class:u8,subclass:u8,interface:u8)->Option<Device>{
+    let _g=crate::scheduler::IrqGuard::new();
+    for bus in 0..=255u8{for slot in 0..32u8{
+        let Some(first)=probe(bus,slot,0)else{continue;};
+        for function in 0..if first.header&0x80!=0{8}else{1}{
+            let dev=if function==0{first}else{let Some(d)=probe(bus,slot,function)else{continue;};d};
+            if (dev.class,dev.subclass,dev.interface)==(class,subclass,interface){return Some(dev);}
+        }
+    }}None
+}
