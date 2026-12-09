@@ -191,8 +191,8 @@ UADD TEMP[4].x, TEMP[2].yyyy, IMM[0].zzzz
 LOAD TEMP[6].x, BUFFER[0], TEMP[4].xxxx
 UADD TEMP[4].x, TEMP[1].xxxx, TEMP[2].xxxx
 UADD TEMP[4].x, TEMP[4].xxxx, TEMP[2].yyyy
-LOAD TEMP[6].y, BUFFER[0], TEMP[4].xxxx
-MUL TEMP[6].x, TEMP[6].xxxx, TEMP[6].yyyy
+LOAD TEMP[8].x, BUFFER[0], TEMP[4].xxxx
+MUL TEMP[6].x, TEMP[6].xxxx, TEMP[8].xxxx
 ADD TEMP[5].x, TEMP[5].xxxx, TEMP[6].xxxx
 UADD TEMP[2].y, TEMP[2].yyyy, IMM[0].yyyy
 ENDLOOP
