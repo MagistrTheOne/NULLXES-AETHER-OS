@@ -3,11 +3,11 @@ use core::cell::UnsafeCell;
 use crate::{debug,drivers::{inb,outb},scheduler::IrqGuard};
 const LIMIT:usize=100_000;
 #[derive(Clone,Copy)]
-pub(crate) enum Event { Key(u8), Shortcut(u8), Mouse(i16,i16,u8) }
-struct State{q:[Option<Event>;64],head:usize,len:usize,packet:[u8;3],at:usize,extended:bool,pause_bytes:u8,ctrl:u8,mouse:bool}
+pub(crate) enum Event { Key(u8), ShiftKey(u8), Edit(u8), Shortcut(u8), Mouse(i16,i16,u8) }
+struct State{q:[Option<Event>;64],head:usize,len:usize,packet:[u8;3],at:usize,extended:bool,pause_bytes:u8,ctrl:u8,shift:u8,caps:bool,caps_down:bool,mouse:bool}
 struct Global(UnsafeCell<State>);
 unsafe impl Sync for Global{}
-static STATE:Global=Global(UnsafeCell::new(State{q:[None;64],head:0,len:0,packet:[0;3],at:0,extended:false,pause_bytes:0,ctrl:0,mouse:false}));
+static STATE:Global=Global(UnsafeCell::new(State{q:[None;64],head:0,len:0,packet:[0;3],at:0,extended:false,pause_bytes:0,ctrl:0,shift:0,caps:false,caps_down:false,mouse:false}));
 fn wait_input()->Result<(),&'static str>{
     for _ in 0..LIMIT{if inb(0x64)&2==0{return Ok(());}core::hint::spin_loop();}
     Err("i8042 input timeout")
@@ -50,7 +50,7 @@ impl State{
         self.q[(self.head+self.len)%self.q.len()]=Some(event);self.len+=1;
     }
     fn consume(&mut self,status:u8,b:u8){
-        if status&0xc0!=0{self.at=0;self.extended=false;self.pause_bytes=0;self.ctrl=0;return;}
+        if status&0xc0!=0{self.at=0;self.extended=false;self.pause_bytes=0;self.ctrl=0;self.shift=0;self.caps_down=false;return;}
         if status&0x20!=0{
             if !self.mouse{return;}
             if self.at==0 && b&8==0{return;}
@@ -73,12 +73,29 @@ impl State{
                 if released{self.ctrl&=!bit;}else{self.ctrl|=bit;}
                 return;
             }
-            if extended||released||b==0xfa{return;}
-            if self.ctrl!=0{
-                if code==0x2e||code==0x2f{self.push(Event::Shortcut(code));}
+            if !extended&&matches!(code,0x2a|0x36){
+                let bit=if code==0x2a{1}else{2};
+                if released{self.shift&=!bit;}else{self.shift|=bit;}return;
+            }
+            if !extended&&code==0x3a{
+                if !released&&!self.caps_down{self.caps=!self.caps;}
+                self.caps_down=!released;return;
+            }
+            if released||b==0xfa{return;}
+            if extended{
+                if matches!(code,0x47|0x48|0x49|0x4b|0x4d|0x4f|0x50|0x51|0x53){self.push(Event::Edit(code));}
+                else if matches!(code,0x1c|0x35){self.push(Event::Key(code));}
                 return;
             }
-            self.push(Event::Key(code));
+            if self.ctrl!=0{
+                if matches!(code,0x1e|0x2e|0x2f|0x26){
+                    self.push(Event::Shortcut(if code==0x2e&&self.shift!=0{0xae}else{code}));
+                }
+                return;
+            }
+            let letter=matches!(code,0x10..=0x19|0x1e..=0x26|0x2c..=0x32);
+            if (self.shift!=0)^(letter&&self.caps){self.push(Event::ShiftKey(code));}
+            else{self.push(Event::Key(code));}
         }
     }
 }
