@@ -497,7 +497,5 @@ fn shell_batch_kind(n:u64,op:u32)->Result<u64,i64>{
             write32(page(0),i*RECORD+16+j*4,fp_bits((j+1)as i64));
         }
     }
-    let bytes=g.tensor.buffers[0].bytes;
-    g.tensor_transfer(0,true,bytes)?;
     g.tensor_batch_submit(0,n,op)
 }
