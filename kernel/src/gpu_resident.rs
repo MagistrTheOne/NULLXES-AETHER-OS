@@ -157,3 +157,117 @@ impl Gpu{
         Ok((first,false))
     }
 }
+
+pub(super) const ATTN:u32=9;
+const ATTENTION:&str=r#"COMP
+PROPERTY CS_FIXED_BLOCK_WIDTH 1
+PROPERTY CS_FIXED_BLOCK_HEIGHT 1
+PROPERTY CS_FIXED_BLOCK_DEPTH 1
+DCL BUFFER[0]
+DCL SV[0], BLOCK_ID
+DCL TEMP[0..8]
+IMM[0] UINT32 {0,4,16,0}
+IMM[1] FLT32 {-64.0,64.0,1.44269504,0.0}
+LOAD TEMP[0], BUFFER[0], IMM[0].xxxx
+UADD TEMP[1].x, TEMP[0].xxxx, IMM[0].zzzz
+UADD TEMP[1].y, TEMP[1].xxxx, TEMP[0].yyyy
+UMUL TEMP[1].z, SV[0].xxxx, IMM[0].yyyy
+UADD TEMP[1].z, TEMP[1].zzzz, TEMP[1].yyyy
+MOV TEMP[2].x, IMM[0].xxxx
+MOV TEMP[3], IMM[1].xwww
+BGNLOOP
+USGE TEMP[4].x, TEMP[2].xxxx, TEMP[0].yyyy
+UIF TEMP[4].xxxx
+BRK
+ENDIF
+MOV TEMP[2].y, IMM[0].xxxx
+MOV TEMP[5].x, IMM[1].wwww
+BGNLOOP
+USGE TEMP[4].x, TEMP[2].yyyy, TEMP[0].xxxx
+UIF TEMP[4].xxxx
+BRK
+ENDIF
+UADD TEMP[4].x, TEMP[2].yyyy, IMM[0].zzzz
+LOAD TEMP[6].x, BUFFER[0], TEMP[4].xxxx
+UADD TEMP[4].x, TEMP[1].xxxx, TEMP[2].xxxx
+UADD TEMP[4].x, TEMP[4].xxxx, TEMP[2].yyyy
+LOAD TEMP[6].y, BUFFER[0], TEMP[4].xxxx
+MUL TEMP[6].x, TEMP[6].xxxx, TEMP[6].yyyy
+ADD TEMP[5].x, TEMP[5].xxxx, TEMP[6].xxxx
+UADD TEMP[2].y, TEMP[2].yyyy, IMM[0].yyyy
+ENDLOOP
+MUL TEMP[5].x, TEMP[5].xxxx, TEMP[0].zzzz
+MAX TEMP[5].x, TEMP[5].xxxx, IMM[1].xxxx
+MIN TEMP[5].x, TEMP[5].xxxx, IMM[1].yyyy
+MAX TEMP[7].x, TEMP[3].xxxx, TEMP[5].xxxx
+ADD TEMP[7].y, TEMP[3].xxxx, -TEMP[7].xxxx
+ADD TEMP[7].z, TEMP[5].xxxx, -TEMP[7].xxxx
+MUL TEMP[7].y, TEMP[7].yyyy, IMM[1].zzzz
+MUL TEMP[7].z, TEMP[7].zzzz, IMM[1].zzzz
+EX2 TEMP[7].y, TEMP[7].yyyy
+EX2 TEMP[7].z, TEMP[7].zzzz
+MUL TEMP[3].y, TEMP[3].yyyy, TEMP[7].yyyy
+ADD TEMP[3].y, TEMP[3].yyyy, TEMP[7].zzzz
+UADD TEMP[4].x, TEMP[1].zzzz, TEMP[2].xxxx
+LOAD TEMP[8].x, BUFFER[0], TEMP[4].xxxx
+MUL TEMP[8].x, TEMP[8].xxxx, TEMP[7].zzzz
+MUL TEMP[3].z, TEMP[3].zzzz, TEMP[7].yyyy
+ADD TEMP[3].z, TEMP[3].zzzz, TEMP[8].xxxx
+MOV TEMP[3].x, TEMP[7].xxxx
+UADD TEMP[2].x, TEMP[2].xxxx, TEMP[0].xxxx
+ENDLOOP
+RCP TEMP[4].x, TEMP[3].yyyy
+MUL TEMP[3].z, TEMP[3].zzzz, TEMP[4].xxxx
+UMUL TEMP[4].x, SV[0].xxxx, IMM[0].yyyy
+UADD TEMP[4].x, TEMP[4].xxxx, TEMP[0].wwww
+STORE BUFFER[0].x, TEMP[4].xxxx, TEMP[3].zzzz
+END
+"#;
+
+impl Gpu{
+    pub(super) fn attention_submit(&mut self,slot:usize,head:u64,tokens:u64,scale:u64)->Result<u64,i64>{
+        self.tensor_idle(slot)?;
+        if head==0||head>128||tokens==0||tokens>256||scale>0x3f800000||scale==0||
+            head>u64::from(self.tensor.buffers[slot].max_grid){return Err(-22);}
+        let h=head as usize;let t=tokens as usize;
+        let output=16+4*h*(1+2*t);
+        if output+4*h>self.tensor.buffers[slot].bytes{return Err(-22);}
+        for i in (16..output).step_by(4){
+            let v=read32(page(slot),i);
+            if !finite(v)||v&0x7fffffff>0x42800000{return Err(-22);}
+        }
+        let job=self.tensor_handle()?;
+        let r=&mut self.tensor.resident[slot];
+        r.rows=h;r.cols=t;r.offset=output;r.stride=scale as usize;
+        self.tensor.buffers[slot].job=Job{handle:job,op:ATTN,records:h,state:QUEUED,..Job::EMPTY};
+        Ok(job)
+    }
+    pub(super) fn attention_execute(&mut self,slot:usize)->Result<([u32;4],bool),i64>{
+        if !self.online{return Err(-19);}
+        let r=self.tensor.resident[slot];let h=r.rows;let t=r.cols;let out=r.offset;
+        if self.tensor.resident[slot].shaders&4==0{
+            let mut source=[0u8;3072];let n=ATTENTION.len();
+            if n+1>source.len(){return Err(-90);}
+            source[..n].copy_from_slice(ATTENTION.as_bytes());
+            let mut e=Encoder::new();e.shader_handle(shader(ATTN),&source[..n+1])?;
+            self.tensor_send(slot,&e)?;
+            self.tensor.resident[slot].shaders|=4;
+        }
+        for(i,v)in [4*h,4*h*t,r.stride,out].into_iter().enumerate(){write32(page(slot),4*i,v as u32);}
+        for i in 0..h{write32(page(slot),out+i*4,POISON);}
+        self.resident_range(slot,res(slot),true,0,out+h*4)?;
+        let mut e=Encoder::new();
+        e.cmd(31,0,&[shader(ATTN),COMPUTE_STAGE])?;
+        e.cmd(34,0,&[COMPUTE_STAGE,0,0,(out+h*4)as u32,res(slot)])?;
+        e.cmd(37,0,&[1,1,1,h as u32,1,1,0,0])?;
+        e.cmd(36,0,&[0xfff])?;
+        self.tensor_send(slot,&e)?;
+        self.resident_range(slot,res(slot),false,out,h*4)?;
+        for i in 0..h{
+            let v=read32(page(slot),out+i*4);
+            if !finite(v)||v&0x7fffffff>0x42800100{return Err(-5);}
+        }
+        let first=core::array::from_fn(|i|if i<h{read32(page(slot),out+i*4)}else{0});
+        debug::write(b"AETHER GPU FUSED ATTENTION READBACK\n");Ok((first,false))
+    }
+}
