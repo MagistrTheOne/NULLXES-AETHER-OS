@@ -19,7 +19,7 @@ const MOUNTS:[&[u8];5]=[b"/",b"/bin",b"/tmp",b"/ipc",b"/disk"];
 #[derive(Clone,Copy)]
 struct Window{r:Rect,restore:Rect,kind:u8,visible:bool,maximized:bool}
 const fn window(kind:u8)->Window{Window{r:EMPTY,restore:EMPTY,kind,visible:kind<3,maximized:false}}
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,PartialEq,Eq)]
 struct Line{bytes:[u8;LINE_CAP],len:usize}
 impl Line{
     const EMPTY:Self=Self{bytes:[0;LINE_CAP],len:0};
@@ -37,7 +37,9 @@ struct Scene{
     caret:usize,select_input:bool,selected_line:Option<usize>,scroll:usize,font:i32,
     history:[Line;HISTORY],history_len:usize,history_pos:usize,draft:Line,shell_cwd:[u8;64],shell_cwd_len:usize,
     clipboard:crate::clipboard::Clipboard,
-    last_refresh:u64,free:u64,ticks:u64,
+    last_refresh:u64,last_net:u64,free:u64,ticks:u64,
+    file_rev:u64,term_rev:u64,term_layout:TermLayout,
+    gui_stamps:[crate::gui::SurfaceStamp;crate::scheduler::MAX],stats:RenderStats,
 }
 struct Global(UnsafeCell<Scene>);unsafe impl Sync for Global{}
 static SCENE:Global=Global(UnsafeCell::new(Scene{
@@ -47,11 +49,110 @@ static SCENE:Global=Global(UnsafeCell::new(Scene{
     lines:[Line::EMPTY;SCROLLBACK],line_count:0,command:[0;CMD_CAP],command_len:0,
     caret:0,select_input:false,selected_line:None,scroll:0,font:2,
     history:[Line::EMPTY;HISTORY],history_len:0,history_pos:0,draft:Line::EMPTY,shell_cwd:[0;64],shell_cwd_len:0,
-    last_refresh:0,free:0,ticks:0,
+    last_refresh:0,last_net:0,free:0,ticks:0,
+    file_rev:0,term_rev:0,term_layout:TermLayout::EMPTY,
+    gui_stamps:[crate::gui::SurfaceStamp::EMPTY;crate::scheduler::MAX],stats:RenderStats::EMPTY,
     clipboard:crate::clipboard::Clipboard::new(),
 }));
 fn rect(x:i32,y:i32,w:i32,h:i32)->Rect{Rect{x,y,w,h}}
 fn cursor(s:&Scene)->Rect{rect(s.x,s.y,20,24)}
+fn nonempty(r:Rect)->bool{r.w>0&&r.h>0}
+fn overlaps(a:Rect,b:Rect)->bool{nonempty(a.intersect(b))}
+fn same_rect(a:Rect,b:Rect)->bool{(a.x,a.y,a.w,a.h)==(b.x,b.y,b.w,b.h)}
+fn painted(r:Rect)->Rect{rect(r.x,r.y,r.w+4,r.h+6)}
+fn area(r:Rect)->u64{(r.w.max(0)as u64)*(r.h.max(0)as u64)}
+const DIRTY_CAP:usize=32;
+struct Damage{regions:[Rect;DIRTY_CAP],len:usize,bounds:Rect,overflow:bool}
+impl Damage{
+    fn new(bounds:Rect)->Self{Self{regions:[EMPTY;DIRTY_CAP],len:0,bounds,overflow:false}}
+    fn full(&mut self){self.regions[0]=self.bounds;self.len=1;}
+    fn add(&mut self,r:Rect){
+        let mut r=r.intersect(self.bounds);if !nonempty(r){return;}
+        let mut i=0;
+        // Restart after a merge because the bounding rectangle may intersect
+        // a region previously visited. Disjoint/edge-touching regions stay separate.
+        while i<self.len{
+            if overlaps(r,self.regions[i]){
+                r=r.union(self.regions[i]);self.len-=1;self.regions[i]=self.regions[self.len];i=0;
+            }else{i+=1;}
+        }
+        if self.len==DIRTY_CAP{self.overflow=true;self.full();return;}
+        self.regions[self.len]=r;self.len+=1;
+    }
+    fn window(&mut self,s:&Scene,kind:u8){
+        if let Some(w)=s.windows.iter().find(|w|w.visible&&w.kind==kind){self.add(painted(w.r));}
+    }
+}
+#[derive(Clone,Copy)]
+struct RenderStats{
+    batches:u64,regions:u64,pixels:u64,full:u64,overflows:u64,
+    last_regions:u64,last_pixels:u64,last_tsc:u64,max_tsc:u64,last_ticks:u64,
+}
+impl RenderStats{const EMPTY:Self=Self{batches:0,regions:0,pixels:0,full:0,overflows:0,last_regions:0,last_pixels:0,last_tsc:0,max_tsc:0,last_ticks:0};}
+fn stamp()->u64{
+    // x86_64 TSC is optional on unusual CPUs; PIT elapsed ticks are also
+    // recorded. No assumption about TSC frequency or host execution cycles.
+    if unsafe{core::arch::x86_64::__cpuid(1)}.edx&(1<<4)==0{return 0;}
+    let lo:u32;let hi:u32;
+    unsafe{core::arch::asm!("lfence","rdtsc",out("eax")lo,out("edx")hi,options(nostack,preserves_flags));}
+    (u64::from(hi)<<32)|u64::from(lo)
+}
+struct TermLayout{cols:usize,revision:u64,offsets:[usize;SCROLLBACK+1]}
+impl TermLayout{const EMPTY:Self=Self{cols:0,revision:0,offsets:[0;SCROLLBACK+1]};}
+fn update_term_layout(s:&mut Scene){
+    let Some(w)=s.windows.iter().find(|w|w.kind==2)else{return;};
+    let cols=term_cols(s,w.r);
+    if s.term_layout.cols==cols&&s.term_layout.revision==s.term_rev{return;}
+    s.term_layout.cols=cols;s.term_layout.revision=s.term_rev;s.term_layout.offsets[0]=0;
+    for i in 0..s.line_count{s.term_layout.offsets[i+1]=s.term_layout.offsets[i]+line_rows(&s.lines[i],cols);}
+}
+#[derive(PartialEq,Eq)]
+struct TermView{revision:u64,input:Line,caret:usize,select:bool,line:Option<usize>,scroll:usize,font:i32}
+impl TermView{
+    fn get(s:&Scene)->Self{Self{revision:s.term_rev,input:Line::from(&s.command[..s.command_len]),caret:s.caret,
+        select:s.select_input,line:s.selected_line,scroll:s.scroll,font:s.font}}
+}
+#[derive(PartialEq,Eq)]
+struct FileView{revision:u64,mount:usize,first:usize,cwd:Line,selected:usize,preview:Line}
+impl FileView{fn get(s:&Scene)->Self{Self{revision:s.file_rev,mount:s.mount,first:s.file_first,cwd:Line::from(&s.cwd[..s.cwd_len]),selected:s.selected,preview:s.preview}}}
+fn window_changes(old:&[Window;7],s:&Scene,d:Display,damage:&mut Damage){
+    let old_focus=old.iter().rposition(|w|w.visible).map(|i|old[i].kind);
+    let new_focus=active(s).map(|i|s.windows[i].kind);
+    for (i,w) in old.iter().enumerate(){
+        let Some(j)=s.windows.iter().position(|v|v.kind==w.kind)else{continue;};
+        let v=s.windows[j];
+        if w.visible!=v.visible{
+            damage.add(dock_button(d,i32::from(w.kind)));
+        }
+        if w.visible!=v.visible||!same_rect(w.r,v.r)||w.maximized!=v.maximized||
+           (old_focus==Some(w.kind))!=(new_focus==Some(w.kind)){
+            if w.visible{damage.add(painted(w.r));}
+            if v.visible{damage.add(painted(v.r));}
+        }
+        // Only a changed overlap needs recomposition when relative z-order
+        // changes but neither window moves nor changes visibility.
+        if w.visible&&v.visible{
+            for u in &old[i+1..]{
+                if !u.visible{continue;}
+                if let Some(k)=s.windows.iter().position(|n|n.kind==u.kind&&n.visible){
+                    if j>k{damage.add(painted(w.r).intersect(painted(u.r)));damage.add(painted(v.r).intersect(painted(s.windows[k].r)));}
+                }
+            }
+        }
+    }
+}
+fn surface_rect(v:crate::gui::SurfaceStamp)->Option<Rect>{v.rect.map(|(x,y,w,h)|rect(x,y,w,h))}
+fn update_surfaces(s:&mut Scene,d:Display,damage:&mut Damage){
+    let generation=crate::gui::generation();if generation==s.gui_gen{return;}
+    let next=crate::gui::surface_stamps(d);
+    for i in 1..crate::scheduler::MAX{
+        if next[i]!=s.gui_stamps[i]{
+            if let Some(r)=surface_rect(s.gui_stamps[i]){damage.add(r);}
+            if let Some(r)=surface_rect(next[i]){damage.add(r);}
+        }
+    }
+    s.gui_stamps=next;s.gui_gen=generation;
+}
 fn host_wifi()->([u8;32],usize){
     use crate::drivers::{inb,outw};
     fn read32()->u32{let mut b=[0;4];for v in &mut b{*v=crate::drivers::inb(0x511);}u32::from_be_bytes(b)}
@@ -99,14 +200,15 @@ fn shown_rows(r:Rect)->usize{((r.h-168).max(0)/34)as usize}
 fn active(s:&Scene)->Option<usize>{s.windows.iter().rposition(|w|w.visible)}
 fn push(s:&mut Scene,l:Line){
     if s.line_count==s.lines.len(){s.lines.rotate_left(1);s.line_count-=1;s.selected_line=s.selected_line.and_then(|i|i.checked_sub(1));}
-    s.lines[s.line_count]=l;s.line_count+=1;
+    s.lines[s.line_count]=l;s.line_count+=1;s.term_rev=s.term_rev.wrapping_add(1);
 }
 fn say(s:&mut Scene,b:&[u8]){push(s,Line::from(b));}
 fn refresh(s:&mut Scene){
+    let old=s.entries;let count=s.count;
     if s.cwd_len==0{s.cwd[0]=b'/';s.cwd_len=1;}
     s.count=match crate::io::list_path(&s.cwd[..s.cwd_len],&mut s.entries){Ok(n)=>n,Err(e)=>{s.preview=Line::from(e.as_bytes());0}};
     if s.selected>=s.count{s.selected=usize::MAX;s.preview=Line::EMPTY;}
-    s.free=crate::memory::free_count();s.ticks=crate::timer::ticks();
+    if count!=s.count||old[..count]!=s.entries[..s.count]{s.file_rev=s.file_rev.wrapping_add(1);}
 }
 fn mount(s:&mut Scene,m:usize){
     s.file_first=0;s.mount=m;s.cwd.fill(0);s.cwd[..MOUNTS[m].len()].copy_from_slice(MOUNTS[m]);s.cwd_len=MOUNTS[m].len();
@@ -138,7 +240,7 @@ fn preview(s:&mut Scene,i:usize){
     }
 }
 
-fn clear_output(s:&mut Scene){s.lines.fill(Line::EMPTY);s.line_count=0;s.scroll=0;s.selected_line=None;}
+fn clear_output(s:&mut Scene){if s.line_count!=0{s.term_rev=s.term_rev.wrapping_add(1);}s.line_count=0;s.scroll=0;s.selected_line=None;}
 fn clear_input(s:&mut Scene){s.command_len=0;s.caret=0;s.select_input=false;}
 fn insert_input(s:&mut Scene,data:&[u8])->bool{
     let base=if s.select_input{0}else{s.command_len};
@@ -313,7 +415,7 @@ fn execute(s:&mut Scene){
     s.scroll=0;s.selected_line=None;
     remember(s,command);
     let mut echo=Line::from(b"$ ");let _=echo.write_str(core::str::from_utf8(command.bytes()).unwrap_or(""));push(s,echo);
-    clear_input(s);refresh(s);
+    clear_input(s);
     // CMD-like case-insensitive verb, preserve argument bytes.
     let end=command.bytes().iter().position(|&b|b==b' ').unwrap_or(command.len);
     command.bytes[..end].make_ascii_lowercase();
@@ -331,16 +433,26 @@ fn execute(s:&mut Scene){
     else if c==b"echo"{say(s,b"");}
     else if let Some(p)=c.strip_prefix(b"echo "){say(s,p);}
     else if c==b"exit"{if let Some(i)=terminal_focus(s){s.windows[i].visible=false;}}
+    else if c==b"renderstats"{
+        let v=s.stats;
+        for (label,n) in [
+            ("Batches",v.batches),("Dirty regions total",v.regions),("Dirty pixels total",v.pixels),
+            ("Full-screen redraws",v.full),("Damage overflow fallbacks",v.overflows),
+            ("Last regions",v.last_regions),("Last dirty pixels",v.last_pixels),
+            ("Last render + present TSC ticks",v.last_tsc),("Max render + present TSC ticks",v.max_tsc),
+            ("Last render + present PIT ticks (10ms)",v.last_ticks)
+        ]{let mut l=Line::EMPTY;let _=write!(l,"{}: {}",label,n);push(s,l);}
+    }
     else if c==b"resolution"{
         if let Some(d)=graphics::display(){let mut l=Line::EMPTY;let _=write!(l,"Native framebuffer: {} x {}",d.width,d.height);push(s,l);}
     }
     else if let Some(p)=c.strip_prefix(b"font "){
         match p{b"1"=>s.font=1,b"2"=>s.font=2,b"3"=>s.font=3,_=>say(s,b"Usage: font 1|2|3")}
     }
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"open settings | tasks | chat | notifications | files");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");say(s,b"dir [PATH]  cd PATH  pwd  type PATH  echo TEXT");say(s,b"cls ver history doskey /history exit");say(s,b"md rd del ren copy SRC DEST");say(s,b"copyout copylog PID resolution font 1|2|3");say(s,b"tasklist ipconfig");say(s,b"Up/Down history; PgUp/PgDn scroll; Ctrl+Shift+C output");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"open settings | tasks | chat | notifications | files");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");say(s,b"dir [PATH]  cd PATH  pwd  type PATH  echo TEXT");say(s,b"cls ver history doskey /history exit");say(s,b"md rd del ren copy SRC DEST");say(s,b"copyout copylog PID resolution font 1|2|3");say(s,b"renderstats - compositor diagnostics");say(s,b"tasklist ipconfig");say(s,b"Up/Down history; PgUp/PgDn scroll; Ctrl+Shift+C output");}
     else if c==b"version"||c==b"ver"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 3.0 GOLD");}
-    else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
-    else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 64 MiB / anonymous 32 MiB");}
+    else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",crate::timer::ticks()/100);push(s,l);}
+    else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",crate::memory::free_count()/256);push(s,l);say(s,b"User VA 64 MiB / anonymous 32 MiB");}
     else if c==b"net"||c==b"ipconfig"{
         let mut l=Line::from(b"Status: ");let _=l.write_str(core::str::from_utf8(net_label(s)).unwrap_or(""));push(s,l);
         if let Some([a,b,c,d])=s.net.ipv4{let mut l=Line::EMPTY;let _=write!(l,"IPv4: {}.{}.{}.{}",a,b,c,d);push(s,l);}else{say(s,b"IPv4: not assigned");}
@@ -668,27 +780,30 @@ fn key_ascii(k:u8,shift:bool)->Option<u8>{
     Some(if shift{b.to_ascii_uppercase()}else{b})
 }
 fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
-    let r=w.r;panel(d,r,clip,focused);let inner=clip.intersect(rect(r.x+8,r.y+4,r.w-16,r.h-12));
+    let r=w.r;if !overlaps(painted(r),clip){return;}
+    panel(d,r,clip,focused);let inner=clip.intersect(rect(r.x+8,r.y+4,r.w-16,r.h-12));if !nonempty(inner){return;}
     d.text(r.x+14,r.y+13,title(w.kind),2,if focused{LIGHT}else{TEXT},inner);
     for (b,label) in [(min_button(r),b"-" as &[u8]),(max_button(r),b"[]"),(close_button(r),b"x")]{
-        button(d,b,inner,false);d.text(b.x+7,b.y+7,label,2,TEXT,inner);
+        if overlaps(b,inner){button(d,b,inner,false);d.text(b.x+7,b.y+7,label,2,TEXT,inner);}
     }
     d.fill(rect(r.x+8,r.y+40,r.w-16,1),inner,0x3a3835);
+    if !overlaps(rect(r.x,r.y+41,r.w,r.h-41),inner){return;}
     match w.kind{
         0=>{
             desktop::system(s,d,r,inner);
         }
         4..=7=>desktop::draw(s,d,w,inner),
         1=>{
-            for i in 0..5{let b=mount_button(r,i);button(d,b,inner,s.mount==i);d.text(b.x+8,b.y+8,MOUNTS[i],2,if s.mount==i{LIGHT}else{TEXT},inner);}
+            for i in 0..5{let b=mount_button(r,i);if !overlaps(b,inner){continue;}button(d,b,inner,s.mount==i);d.text(b.x+8,b.y+8,MOUNTS[i],2,if s.mount==i{LIGHT}else{TEXT},inner);}
             d.text(r.x+22,r.y+88,b"NAME",1,MUTED,inner);
             if r.w>=464{d.text(r.x+r.w-150,r.y+88,b"TYPE",1,MUTED,inner);d.text(r.x+r.w-114,r.y+88,b"SIZE",1,MUTED,inner);d.text(r.x+r.w-63,r.y+88,b"MODIFIED",1,MUTED,inner);}
             if s.mount==0{
-                for i in 1..5{let b=file_row(r,i-1);button(d,b,inner,false);icon(d,1,b.x+6,b.y-2,inner,GOLD);d.text(b.x+48,b.y+8,MOUNTS[i],2,TEXT,inner);}
+                for i in 1..5{let b=file_row(r,i-1);if !overlaps(rect(b.x,b.y-2,b.w,b.h+4),inner){continue;}button(d,b,inner,false);icon(d,1,b.x+6,b.y-2,inner,GOLD);d.text(b.x+48,b.y+8,MOUNTS[i],2,TEXT,inner);}
             }else{
                 let first=s.file_first.min(s.count.saturating_sub(shown_rows(r)));
                 for i in first..(first+shown_rows(r)).min(s.count){
-                    let e=s.entries[i];let b=file_row(r,i-first);button(d,b,inner,s.selected==i);
+                    let b=file_row(r,i-first);if !overlaps(rect(b.x,b.y,b.w,b.h+2),inner){continue;}
+                    let e=s.entries[i];button(d,b,inner,s.selected==i);
                     icon(d,if e.kind==4{1}else{4},b.x+4,b.y,inner,GOLD);d.text(b.x+42,b.y+8,&e.name[..e.len],2,TEXT,inner);
                     let mut l=Line::EMPTY;let _=write!(l,"{} B",e.size);
                     if b.w>=440{d.text(b.x+b.w-137,b.y+8,if e.kind==4{b"DIR"}else{b"FILE"},1,MUTED,inner);let modified=desktop::modified_label(None);d.text(b.x+b.w-22,b.y+8,modified.bytes(),1,MUTED,inner);}
@@ -703,18 +818,23 @@ fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
         }
         _=>{
             rounded(d,rect(r.x+9,r.y+49,r.w-18,r.h-59),inner,6,0x101013,0x09090b);
-            let rows=term_rows(s,r);let cols=term_cols(s,r);let first=term_first(s,r);let step=10*s.font;
+            let rows=term_rows(s,r);let cols=term_cols(s,r);let step=10*s.font;
+            let offsets=&s.term_layout.offsets[..=s.line_count];
+            let total=offsets[s.line_count];
+            let first=total.saturating_sub(rows).saturating_sub(s.scroll);
             let body=inner.intersect(rect(r.x+12,r.y+58,r.w-24,rows as i32*step+2));
-            let mut row=0;
-            for (i,l) in s.lines[..s.line_count].iter().enumerate(){
-                for q in 0..line_rows(l,cols){
-                    if row>=first&&row<first+rows{
-                        let y=r.y+60+(row-first)as i32*step;
-                        let start=(q*cols).min(l.len);let end=(start+cols).min(l.len);
-                        if s.selected_line==Some(i){d.fill(rect(r.x+12,y-1,r.w-24,step),body,0x514523);}
-                        d.text(r.x+16,y,&l.bytes[start..end],s.font,TEXT,body);
-                    }
-                    row+=1;
+            if nonempty(body){
+                let y0=r.y+60;
+                let start_row=((body.y-y0).max(0)/step)as usize;
+                let end_row=(((body.y+body.h-y0).max(0)as usize).div_ceil(step as usize)+1).min(rows);
+                for view_row in start_row..end_row{
+                    let row=first+view_row;if row>=total{break;}
+                    let index=offsets.partition_point(|&v|v<=row)-1;
+                    let l=&s.lines[index];let q=row-offsets[index];
+                    let y=y0+view_row as i32*step;
+                    let start=(q*cols).min(l.len);let end=(start+cols).min(l.len);
+                    if s.selected_line==Some(index){d.fill(rect(r.x+12,y-1,r.w-24,step),body,0x514523);}
+                    d.text(r.x+16,y,&l.bytes[start..end],s.font,TEXT,body);
                 }
             }
             let y=r.y+r.h-34;let cell=6*s.font;
@@ -732,17 +852,20 @@ fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
     }
 }
 fn draw_chrome(s:&Scene,d:Display,clip:Rect){
+    if overlaps(rect(0,0,d.width,48),clip){
     d.fill(rect(0,0,d.width,48),clip,0x141418);d.fill(rect(0,47,d.width,1),clip,0x564721);
     d.text(18,9,"NULLXES ÆTHER OS".as_bytes(),2,LIGHT,clip);d.text(18,28,b"Rust OS / Composer 3.0 GOLD",1,MUTED,clip);
     let n=net_area(d);icon(d,3,n.x+8,6,clip,net_color(s));d.text(n.x+48,16,net_label(s),2,net_color(s),clip);
-    if d.width>=700{for i in 0..4{let b=sidebar(d,i);button(d,b,clip,i==3&&s.net_open);icon(d,i as u8,b.x+11,b.y+10,clip,net_color(s));}}
-    panel(d,dock(d),clip,false);
-    for i in 0..8{let b=dock_button(d,i);let on=if i==3{s.net_open}else{s.windows.iter().any(|w|w.kind==i as u8&&w.visible)};
+    }
+    if d.width>=700{for i in 0..4{let b=sidebar(d,i);if !overlaps(b,clip){continue;}button(d,b,clip,i==3&&s.net_open);icon(d,i as u8,b.x+11,b.y+10,clip,net_color(s));}}
+    if overlaps(painted(dock(d)),clip){panel(d,dock(d),clip,false);
+    for i in 0..8{let b=dock_button(d,i);if !overlaps(b,clip){continue;}let on=if i==3{s.net_open}else{s.windows.iter().any(|w|w.kind==i as u8&&w.visible)};
         button(d,b,clip,on);if i<4{icon(d,i as u8,b.x+4,b.y+9,clip,net_color(s));}else{d.text(b.x+4,b.y+21,[b"SET".as_slice(),b"TASK",b"CHAT",b"NEWS"][(i-4) as usize],1,LIGHT,clip);}
         if on{d.fill(rect(b.x+22,b.y+b.h-5,13,2),clip,GOLD);}
     }
+    }
     d.text(12,d.height-18,b"NULLXES GROUP",1,MUTED,clip);
-    if s.net_open{
+    if s.net_open&&overlaps(painted(popup(d)),clip){
         let r=popup(d);panel(d,r,clip,true);let i=clip.intersect(rect(r.x+10,r.y+8,r.w-20,r.h-16));let x=r.x+14;let y=r.y+12;
         d.text(x,y,b"AETHER NET / DEBUG",2,LIGHT,i);
         d.text(x,y+32,if s.net.level>0{b"Ethernet: link up"}else{b"Ethernet: no active link"},2,TEXT,i);
@@ -759,11 +882,23 @@ fn render(s:&Scene,d:Display,dirty:Rect){
     s.desk.image.paint(d,clip,s.desk.wallpaper());
     let focused=active(s);
     for (i,&w) in s.windows.iter().enumerate(){if w.visible{draw_window(s,d,w,clip,Some(i)==focused);}}
-    crate::gui::paint(d,clip);
+    if s.gui_stamps.iter().any(|&v|surface_rect(v).is_some_and(|r|overlaps(r,clip))){crate::gui::paint(d,clip);}
     draw_chrome(s,d,clip);
-    for y in 0..17{d.fill(rect(s.x,s.y+y,(y/2+1).min(10),1),clip,0x09090b);}
+    if overlaps(cursor(s),clip){for y in 0..17{d.fill(rect(s.x,s.y+y,(y/2+1).min(10),1),clip,0x09090b);}
     for y in 1..14{d.fill(rect(s.x+1,s.y+y,(y/2).max(1),1),clip,0xffffff);}
+    }
     d.present(clip);
+}
+fn render_damage(s:&mut Scene,d:Display,damage:&Damage){
+    if damage.len==0{return;}
+    update_term_layout(s);
+    let start=stamp();let ticks=crate::timer::ticks();let mut pixels=0u64;
+    for &r in &damage.regions[..damage.len]{pixels+=area(r);render(s,d,r);}
+    let elapsed=stamp().wrapping_sub(start);let elapsed_ticks=crate::timer::ticks().wrapping_sub(ticks);
+    let v=&mut s.stats;v.batches=v.batches.saturating_add(1);v.regions=v.regions.saturating_add(damage.len as u64);
+    v.pixels=v.pixels.saturating_add(pixels);if pixels==area(d.bounds()){v.full=v.full.saturating_add(1);}
+    if damage.overflow{v.overflows=v.overflows.saturating_add(1);}
+    v.last_regions=damage.len as u64;v.last_pixels=pixels;v.last_tsc=elapsed;v.max_tsc=v.max_tsc.max(elapsed);v.last_ticks=elapsed_ticks;
 }
 pub(crate) fn initialize(){
     let Some(d)=graphics::display()else{return;};let s=unsafe{&mut *SCENE.0.get()};
@@ -782,60 +917,73 @@ pub(crate) fn initialize(){
     s.desk.notify(b"Desktop initialized");
     s.clipboard.initialize();
     (s.wifi,s.wifi_len)=host_wifi();s.net=crate::net::status();refresh(s);
+    s.desk.telemetry=desktop::Telemetry::sample();s.ticks=crate::timer::ticks();s.free=s.desk.telemetry.memory.map_or(0,|(_,f,_)|f);
+    s.gui_gen=crate::gui::generation();s.gui_stamps=crate::gui::surface_stamps(d);
     if s.wifi_len!=0{debug::write(b"AETHER HOST WIFI BOOT LABEL READY\n");}
     say(s,b"NULLXES AETHER / Native shell");say(s,b"Type help and press Enter.");say(s,b"Ctrl+C copy / Ctrl+V paste");say(s,b"Ctrl+Shift+C transcript / PgUp scroll");
-    render(s,d,d.bounds());
+    let mut damage=Damage::new(d.bounds());damage.full();render_damage(s,d,&damage);
+    debug::write(b"AETHER COMPOSER 09.0.1 DIRTY REGION ENGINE ONLINE\n");
     debug::write(b"AETHER WINDOW COMPOSITOR ONLINE\nAETHER COMPOSITOR FIRST FRAME PRESENTED\nAETHER COMPOSER 3.0 GOLD ONLINE\n");
 }
 pub(crate) fn poll(){
     let Some(d)=graphics::display()else{return;};let s=unsafe{&mut *SCENE.0.get()};if !s.online{return;}
-    let mut damage:Option<Rect>=None;
-    let mut add=|r:Rect|{damage=Some(damage.map_or(r,|old|old.union(r)));};
-    let generation=crate::gui::generation();if generation!=s.gui_gen{s.gui_gen=generation;add(d.bounds());}
-    let net=crate::net::status();
-    if net!=s.net{s.net=net;add(net_area(d));add(dock(d));if s.net_open{add(popup(d));}debug::write(b"AETHER NETWORK STATUS UI UPDATED\n");}
+    let mut damage=Damage::new(d.bounds());
+    let windows=s.windows;let old_cursor=cursor(s);let old_net_open=s.net_open;
+    let old_term=TermView::get(s);let old_file=FileView::get(s);
+    let old_chat=s.desk.chat_view();let old_notices=s.desk.notice_rev;let old_wallpaper=s.desk.wallpaper_rev;
     let now=crate::timer::ticks();
+    if now.wrapping_sub(s.last_net)>=10{
+        s.last_net=now;let net=crate::net::status();
+        if net!=s.net{s.net=net;damage.add(net_area(d));damage.add(dock_button(d,3));
+            if d.width>=700{damage.add(sidebar(d,3));}if s.net_open{damage.add(painted(popup(d)));}
+            debug::write(b"AETHER NETWORK STATUS UI UPDATED\n");}
+    }
     if now.wrapping_sub(s.last_refresh)>=100{
-        s.last_refresh=now;desktop::update(s);let old=s.entries;let old_count=s.count;
-        if s.mount==4{s.free=crate::memory::free_count();s.ticks=now;}else{refresh(s);}
-        for w in &s.windows{if w.visible&&(w.kind==0||w.kind>=5||w.kind==1&&(old!=s.entries||old_count!=s.count)){add(w.r);}}
+        s.last_refresh=now;let old=s.desk.telemetry;let old_second=s.ticks/100;
+        s.desk.telemetry=desktop::Telemetry::sample();s.ticks=now;
+        s.free=s.desk.telemetry.memory.map_or(0,|(_,f,_)|f);
+        desktop::update(s);
+        if s.mount!=0&&s.mount!=4&&s.windows.iter().any(|w|w.visible&&w.kind==1){refresh(s);}
+        if old_second!=s.ticks/100||s.desk.telemetry.system_changed(old){damage.window(s,0);}
+        if s.desk.telemetry.tasks_changed(old){damage.window(s,5);}
+        if s.desk.busy()&&old_second!=s.ticks/100{damage.window(s,6);}
     }
     for _ in 0..32{
-        let Some(e)=crate::input::pop()else{break;};add(cursor(s));
+        let Some(e)=crate::input::pop()else{break;};
         match e{
-            Event::Key(0x0f)=>{s.clipboard.cancel();crate::gui::defocus();if let Some(i)=(0..active(s).unwrap_or(0)).rev().find(|&i|s.windows[i].visible){focus(s,i);add(d.bounds());}}
+            Event::Key(0x0f)=>{s.clipboard.cancel();crate::gui::defocus();if let Some(i)=(0..active(s).unwrap_or(0)).rev().find(|&i|s.windows[i].visible){focus(s,i);}}
             Event::Shortcut(k)=>{
-                if let Some(i)=terminal_focus(s){
+                if terminal_focus(s).is_some(){
                     if k==0x2e{copy_selected(s);}
                     else if k==0xae{copy_output(s);}
                     else if k==0x1e{s.select_input=true;s.selected_line=None;s.caret=s.command_len;}
                     else if k==0x26{clear_output(s);}
                     else if k==0x2f{if let Some(v)=s.clipboard.paste(now){append_clip(s,v);}}
-                    add(s.windows[i].r);
+                    
                 }
             }
             Event::Edit(k)=>{s.clipboard.cancel();
                 if let Some(i)=active(s).filter(|&i|s.windows[i].kind==1&&!s.net_open&&!crate::gui::has_focus()){
                     let rows=shown_rows(s.windows[i].r).max(1);
                     match k{0x49=>s.file_first=s.file_first.saturating_sub(rows),0x51=>s.file_first=(s.file_first+rows).min(s.count.saturating_sub(rows)),_=>{}}
-                    add(s.windows[i].r);
+                    
                 }
-                if let Some(i)=terminal_focus(s){let r=s.windows[i].r;edit_key(s,r,k);add(r);}}
-            Event::ShiftKey(k)=>{s.clipboard.cancel();if !s.net_open&&active(s).is_some_and(|i|s.windows[i].kind==6)&&!crate::gui::has_focus(){desktop::chat_key(s,k,true);add(d.bounds());continue;}if !crate::gui::input_key(k){if let Some(i)=terminal_focus(s){if let Some(c)=key_ascii(k,true){let _=insert_input(s,&[c]);}add(s.windows[i].r);}}}
+                if let Some(i)=terminal_focus(s){let r=s.windows[i].r;edit_key(s,r,k);}}
+            Event::ShiftKey(k)=>{s.clipboard.cancel();if !s.net_open&&active(s).is_some_and(|i|s.windows[i].kind==6)&&!crate::gui::has_focus(){desktop::chat_key(s,k,true);continue;}if !crate::gui::input_key(k){if terminal_focus(s).is_some(){if let Some(c)=key_ascii(k,true){let _=insert_input(s,&[c]);}}}}
             Event::Key(k)=>{
                 s.clipboard.cancel();
-                if k==1&&s.net_open{s.net_open=false;add(d.bounds());}
-                else if k==0x3b{launch(s,0);add(d.bounds());}
-                else if k==0x3c{launch(s,1);add(d.bounds());}
-                else if k==0x3d{launch(s,2);add(d.bounds());}
-                else if (0x3f..=0x42).contains(&k){launch(s,4+k-0x3f);add(d.bounds());}
-                else if k==0x3e{launch(s,3);add(d.bounds());}
+                if k==1&&s.net_open{s.net_open=false;}
+                else if k==0x3b{launch(s,0);}
+                else if k==0x3c{launch(s,1);}
+                else if k==0x3d{launch(s,2);}
+                else if (0x3f..=0x42).contains(&k){launch(s,4+k-0x3f);}
+                else if k==0x3e{launch(s,3);}
                 else if s.net_open{}
                 else if crate::gui::input_key(k){}
                 else if let Some(i)=active(s){
-                    if s.windows[i].kind==6{desktop::chat_key(s,k,false);add(s.windows[i].r);}
+                    if s.windows[i].kind==6{desktop::chat_key(s,k,false);}
                     else if s.windows[i].kind==2{
-                        if k==0x1c{execute(s);add(d.bounds());}
+                        if k==0x1c{execute(s);}
                         else if k==1{clear_input(s);s.selected_line=None;s.scroll=0;}
                         else if k==0x0e{
                             if s.select_input{clear_input(s);}else if s.caret>0{
@@ -843,7 +991,7 @@ pub(crate) fn poll(){
                             }
                         }
                         else if let Some(c)=key_ascii(k,false){let _=insert_input(s,&[c]);}
-                        add(s.windows[i].r);
+                        
                     }
                 }
             }
@@ -854,11 +1002,11 @@ pub(crate) fn poll(){
                     s.drag=false;let mut hit=false;
                     if net_area(d).contains(s.x,s.y){launch(s,3);hit=true;}
                     else{for k in 0..8{if dock_button(d,k).contains(s.x,s.y)||(k<4&&d.width>=700&&sidebar(d,k).contains(s.x,s.y)){launch(s,k as u8);hit=true;break;}}}
-                    if hit{add(d.bounds());}
+                    if hit{}
                     else if s.net_open&&popup(d).contains(s.x,s.y){}
-                    else if crate::gui::click(d,s.x,s.y){add(d.bounds());}
+                    else if crate::gui::click(d,s.x,s.y){}
                     else if let Some(i)=s.windows.iter().rposition(|w|w.visible&&w.r.contains(s.x,s.y)){
-                        focus(s,i);let w=s.windows[6];let r=w.r;add(d.bounds());
+                        focus(s,i);let w=s.windows[6];let r=w.r;
                         if close_button(r).contains(s.x,s.y)||min_button(r).contains(s.x,s.y){s.windows[6].visible=false;}
                         else if max_button(r).contains(s.x,s.y){maximize(s,d);}
                         else if s.y<r.y+40&&!w.maximized{s.drag=true;}
@@ -872,22 +1020,34 @@ pub(crate) fn poll(){
                         }
                     }
                 }
-                if b&2!=0&&s.buttons&2==0{if let Some(i)=terminal_focus(s){if s.windows[i].r.contains(s.x,s.y){if let Some(v)=s.clipboard.paste(now){append_clip(s,v);}add(s.windows[i].r);}}}
+                if b&2!=0&&s.buttons&2==0{if let Some(i)=terminal_focus(s){if s.windows[i].r.contains(s.x,s.y){if let Some(v)=s.clipboard.paste(now){append_clip(s,v);}}}}
                 if b&1==0{s.drag=false;}
                 if s.drag&&s.buttons&1!=0{
-                    let r=&mut s.windows[6].r;let before=*r;
+                    let r=&mut s.windows[6].r;
                     r.x=(r.x+s.x-old.0).clamp(0,(d.width-r.w).max(0));
                     r.y=(r.y+s.y-old.1).clamp(49,(d.height-r.h-76).max(49));
-                    add(rect(before.x,before.y,before.w+5,before.h+7));add(rect(r.x,r.y,r.w+5,r.h+7));
+
                 }
                 s.buttons=b;
             }
         }
-        add(cursor(s));
+
         if !s.first_input{s.first_input=true;debug::write(b"AETHER COMPOSITOR INPUT EVENT PASS\n");}
     }
     let term=terminal_focus(s);
     if term.is_none(){s.clipboard.cancel();}
-    if let Some(v)=s.clipboard.poll(now){if let Some(i)=term{append_clip(s,v);add(s.windows[i].r);}}
-    if let Some(r)=damage{render(s,d,r);}
+    if let Some(v)=s.clipboard.poll(now){if term.is_some(){append_clip(s,v);}}
+    if !windows.iter().any(|w|w.visible&&w.kind==1)&&s.windows.iter().any(|w|w.visible&&w.kind==1){refresh(s);}
+    window_changes(&windows,s,d,&mut damage);
+    if old_net_open!=s.net_open{
+        damage.add(painted(popup(d)));damage.add(dock_button(d,3));if d.width>=700{damage.add(sidebar(d,3));}
+    }
+    if old_term!=TermView::get(s){damage.window(s,2);}
+    if old_file!=FileView::get(s){damage.window(s,1);}
+    if old_chat!=s.desk.chat_view(){damage.window(s,6);}
+    if old_notices!=s.desk.notice_rev{damage.window(s,7);}
+    if old_wallpaper!=s.desk.wallpaper_rev{damage.full();}
+    let new_cursor=cursor(s);if !same_rect(old_cursor,new_cursor){damage.add(old_cursor);damage.add(new_cursor);}
+    update_surfaces(s,d,&mut damage);
+    render_damage(s,d,&damage);
 }
