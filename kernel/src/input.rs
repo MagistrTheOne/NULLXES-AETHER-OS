@@ -94,7 +94,8 @@ impl State{
                 return;
             }
             let letter=matches!(code,0x10..=0x19|0x1e..=0x26|0x2c..=0x32);
-            if (self.shift!=0)^(letter&&self.caps){self.push(Event::ShiftKey(code));}
+            let printable=letter||matches!(code,0x02..=0x0d|0x1a|0x1b|0x27..=0x29|0x2b|0x33..=0x35|0x39);
+            if printable&&((self.shift!=0)^(letter&&self.caps)){self.push(Event::ShiftKey(code));}
             else{self.push(Event::Key(code));}
         }
     }
