@@ -9,7 +9,7 @@ impl Phase {
     }
 }
 
-#[derive(Clone,Copy,PartialEq,Eq)]
+#[derive(Clone,Copy)]
 pub(super) struct Telemetry {
     pub(super) memory:Option<(u64,u64,u64)>, scanout:bool, compute:bool,
     rows:[crate::scheduler::ProcessInfo;crate::scheduler::MAX], count:usize,
@@ -28,7 +28,7 @@ impl Telemetry {
         self.scanout!=old.scanout||self.compute!=old.compute
     }
     pub(super) fn tasks_changed(self,old:Self)->bool{
-        self.count!=old.count||self.rows[..self.count]!=old.rows[..old.count]
+        self.count!=old.count||self.rows[..self.count].iter().zip(&old.rows[..old.count]).any(|(a,b)|(a.pid,a.state,a.ticks)!=(b.pid,b.state,b.ticks))
     }
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
