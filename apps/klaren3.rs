@@ -177,7 +177,7 @@ impl Model{
         let payload=weights.bytes();let mut crc=!0u32;
         for chunk in payload.chunks_mut(4096){file.exact(chunk)?;crc=crc32_update(crc,chunk);}
         let mut extra=[0;1];if file.read(&mut extra)?!=0{return Err("trailing model bytes");}
-        if !crc!=u32at(&h,24){return Err("model CRC32 mismatch");}
+        if (!crc)!=u32at(&h,24){return Err("model CRC32 mismatch");}
         let tok=Tokenizer::load(payload,s.vocab-BASE_VOCAB)?;
         let mut at=(s.vocab-BASE_VOCAB)*4;let mut offsets=[0;40];let mut scales=[0;40];
         for i in 0..s.tensors(){
@@ -382,7 +382,8 @@ fn turn(f:&File,d:&mut Decoder<'_>,input:&[u8],turn_id:usize,load_ticks:usize)->
         else if m.dtype!=1{b"Packed INT CPU / scalar attention\n"}
         else if d.engine.avx{b"FP16 decode / AVX2 CPU\n"}else{b"FP16 decode / scalar CPU\n"};
     f.write(mode)?;
-    f.write(if reset{b"Context reset\n"}else{b"Context retained\n"})?;
+    let context:&[u8]=if turn_id==1{b"Context initialized\n"}else if reset{b"Context reset\n"}else{b"Context retained\n"};
+    f.write(context)?;
     number(f,b"BPE prompt tokens ",nt)?;
     let jobs=d.engine.gpu_jobs();let begin=ticks();
     let mut next=d.next(BOS)?;
