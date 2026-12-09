@@ -5,6 +5,10 @@ use crate::{storage,debug,scheduler::IrqGuard};
 use core::cell::UnsafeCell;
 const SECTOR:usize=512;
 const MAX_CHAIN:u32=1024;
+const FILE_CHAIN:usize=4096;
+struct FileSeen(UnsafeCell<[u32;8192]>);
+unsafe impl Sync for FileSeen{}
+static FILE_SEEN:FileSeen=FileSeen(UnsafeCell::new([0;8192]));
 const ESP:[u8;16]=[0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b];
 const BASIC:[u8;16]=[0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7];
 fn u16at(b:&[u8],o:usize)->u16{u16::from_le_bytes([b[o],b[o+1]])}
@@ -155,16 +159,22 @@ pub(crate) fn list(path:&[u8],out:&mut[Entry;16])->Result<usize,&'static str>{
     v.walk(f,|e|{out[n]=e;n+=1;n<out.len()})?;Ok(n)
 }
 pub(crate) fn read_at(file:File,offset:usize,out:&mut[u8])->Result<usize,&'static str>{
+    let _g=IrqGuard::new();
     let v=volume()?;if file.dir{return Err("cannot read directory");}
     let count=out.len().min((file.size as usize).saturating_sub(offset));if count==0{return Ok(0);}
     let cb=v.spc as usize*512;let skip=offset/cb;
-    if skip>=MAX_CHAIN as usize||offset.checked_add(count).is_none_or(|n|n.div_ceil(cb)>MAX_CHAIN as usize){return Err("FAT read chain limit");}
-    let mut c=file.cluster;let mut visited=[0u32;MAX_CHAIN as usize];let mut steps=0;
+    if skip>=FILE_CHAIN||offset.checked_add(count).is_none_or(|n|n.div_ceil(cb)>FILE_CHAIN){return Err("FAT read chain limit");}
+    let mut c=file.cluster;let visited=unsafe{&mut *FILE_SEEN.0.get()};visited.fill(0);let mut steps=0;
     // Detect cycles with a bounded visited list. Limit work for hostile media.
     let mut done=0;let mut local=offset%cb;
     loop{
-        if steps>=MAX_CHAIN as usize||visited[..steps].contains(&c){return Err("FAT cyclic chain");}
-        visited[steps]=c;steps+=1;
+        if steps>=FILE_CHAIN||!v.valid(c){return Err("FAT file chain limit");}
+        let mut i=(c.wrapping_mul(0x9e3779b1)as usize)&(visited.len()-1);
+        while visited[i]!=0{
+            if visited[i]==c{return Err("FAT cyclic chain");}
+            i=(i+1)&(visited.len()-1);
+        }
+        visited[i]=c;steps+=1;
         let start=v.sector(c)?;
         if steps>skip{
             while local<cb&&done<count{
