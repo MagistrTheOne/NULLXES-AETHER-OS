@@ -90,12 +90,12 @@ fn bits_q(v:u32)->R<i64>{
 const CAP:usize=65536;
 const RECORD:usize=48;
 const MAX_RECORDS:usize=CAP/RECORD;
-struct Gpu{handle:u64,work:Region,jobs:usize,resident:bool,cache:[CacheEntry;16],clock:u64,uploads:usize,hits:usize,evictions:usize}
+struct Gpu{handle:u64,work:Region,jobs:usize,resident:bool,cache:[CacheEntry;16],clock:u64,uploads:usize,hits:usize,evictions:usize,fused:usize}
 impl Gpu{
     fn new()->R<Self>{
         let work=Region::new(CAP)?;
         let handle=checked(syscall(52,CAP as u64,0,0))? as u64;
-        Ok(Self{handle,work,jobs:0,resident:false,cache:[CacheEntry::EMPTY;16],clock:0,uploads:0,hits:0,evictions:0})
+        Ok(Self{handle,work,jobs:0,resident:false,cache:[CacheEntry::EMPTY;16],clock:0,uploads:0,hits:0,evictions:0,fused:0})
     }
     fn batch(&mut self,records:usize)->R<()>{
         if records==0||records>MAX_RECORDS{return Err("GPU tile bounds");}
@@ -291,4 +291,66 @@ impl Engine{
     pub(crate) fn residency_stats(&self)->(usize,usize,usize){
         self.gpu.as_ref().map_or((0,0,0),|g|(g.uploads,g.hits,g.evictions))
     }
+}
+
+
+fn exp_ref(delta:i32)->u64{
+    if delta<=-32*65536{return 0;}
+    let mut x=((1i64<<32)+i64::from(delta.min(0)))as u64;
+    for _ in 0..16{x=((u128::from(x)*u128::from(x))>>32)as u64;}x
+}
+impl Gpu{
+    fn fused_attention(&mut self,q:&[i32],keys:&[i32],values:&[i32],stride:usize,base:usize,tokens:usize,out:&mut[i32],scale:i32)->R<()>{
+        let h=q.len();
+        if h==0||h>128||tokens==0||tokens>256||out.len()!=h||base+h>stride||
+            keys.len()<tokens*stride||values.len()<tokens*stride||scale<=0||scale>65536{return Err("fused attention shape");}
+        let output=16+4*h*(1+2*tokens);
+        if output+4*h>CAP{return Err("fused attention tile capacity");}
+        {
+            let wire=&mut self.work.bytes()[..output-16];
+            let mut at=0;
+            for &v in q{wire[at..at+4].copy_from_slice(&q_bits(v).to_le_bytes());at+=4;}
+            for src in [keys,values]{
+                for i in 0..tokens{for &v in &src[i*stride+base..i*stride+base+h]{
+                    wire[at..at+4].copy_from_slice(&q_bits(v).to_le_bytes());at+=4;
+                }}
+            }
+            for (i,chunk) in wire.chunks(4096).enumerate(){
+                if checked(syscall4(62,self.handle,(16+i*4096)as u64,chunk.as_ptr()as u64,chunk.len()as u64))?!=chunk.len(){return Err("attention stage short");}
+            }
+        }
+        let job=checked(syscall4(66,self.handle,h as u64,tokens as u64,u64::from(q_bits(scale))))? as u64;
+        self.wait_job(job)?;
+        let wire=&mut self.work.bytes()[..h*4];
+        if checked(syscall4(54,self.handle,output as u64,wire.as_mut_ptr()as u64,wire.len()as u64))?!=wire.len(){return Err("attention readback short");}
+        // Reference uses high-precision integer max-subtracted exponential.
+        // GPU uses online FP32 softmax; allow documented conservative error.
+        let mut scores=[0i32;256];let mut weights=[0u64;256];let mut max=i32::MIN;
+        for i in 0..tokens{
+            scores[i]=clip((dot(q,&keys[i*stride+base..i*stride+base+h],false)*i64::from(scale))>>16);
+            max=max.max(scores[i]);
+        }
+        let mut sum=0u64;
+        for i in 0..tokens{weights[i]=exp_ref(scores[i].saturating_sub(max));sum+=weights[i];}
+        if sum==0{return Err("attention reference zero");}
+        for j in 0..h{
+            let got=bits_q(u32::from_le_bytes(wire[j*4..j*4+4].try_into().unwrap()))?;
+            let mut acc=0i128;let mut maxabs=0i64;
+            for i in 0..tokens{
+                let v=i64::from(values[i*stride+base+j]);maxabs=maxabs.max(v.abs());
+                acc+=i128::from(v)*i128::from(weights[i]);
+            }
+            let want=(acc/i128::from(sum))as i64;
+            let tolerance=if tokens==1{2}else{256+maxabs/128};
+            if (got-want).abs()>tolerance{return Err("fused attention numeric mismatch");}
+            out[j]=clip(got);
+        }
+        self.fused+=1;Ok(())
+    }
+}
+impl Engine{
+    pub(crate) fn fused_attention(&mut self,q:&[i32],keys:&[i32],values:&[i32],stride:usize,base:usize,tokens:usize,out:&mut[i32],scale:i32)->R<()>{
+        self.gpu.as_mut().ok_or("GPU unavailable")?.fused_attention(q,keys,values,stride,base,tokens,out,scale)
+    }
+    pub(crate) fn fused_jobs(&self)->usize{self.gpu.as_ref().map_or(0,|g|g.fused)}
 }
