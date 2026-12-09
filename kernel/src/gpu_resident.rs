@@ -86,7 +86,7 @@ impl Gpu{
         debug::write(b"AETHER GPU RESIDENT WEIGHT RESOURCE ONLINE\n");Ok(WEIGHT_CAP as u64)
     }
     pub(super) fn resident_release(&mut self,slot:usize)->Result<(),i64>{
-        if !self.tensor.resident[slot].open{return Ok(());}
+        if !self.tensor.resident[slot].open{self.tensor.resident[slot]=Resident::EMPTY;return Ok(());}
         if self.online{
             let mut r=[0;8];put32(&mut r,0,rid(slot));
             self.exchange(0x0203,ctx(slot),&r,OK_NODATA,24).map_err(|_|-5i64)?;
