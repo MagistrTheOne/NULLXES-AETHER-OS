@@ -9,9 +9,9 @@ klr_dot_avx2:
     xor eax,eax
     vpxor ymm4,ymm4,ymm4
     vpxor ymm5,ymm5,ymm5
-1:
+.Lklr_dot_loop:
     cmp rdx,8
-    jb 2f
+    jb .Lklr_dot_reduce
     vmovdqu ymm0,ymmword ptr [rdi]
     vmovdqu ymm1,ymmword ptr [rsi]
     vpmuldq ymm2,ymm0,ymm1
@@ -23,8 +23,8 @@ klr_dot_avx2:
     add rdi,32
     add rsi,32
     sub rdx,8
-    jmp 1b
-2:
+    jmp .Lklr_dot_loop
+.Lklr_dot_reduce:
     vpaddq ymm4,ymm4,ymm5
     vextracti128 xmm0,ymm4,1
     vpaddq xmm4,xmm4,xmm0
@@ -32,9 +32,9 @@ klr_dot_avx2:
     vpextrq rcx,xmm4,1
     add rax,rcx
     vzeroupper
-3:
+.Lklr_dot_tail:
     test rdx,rdx
-    jz 4f
+    jz .Lklr_dot_done
     movsxd r8,dword ptr [rdi]
     movsxd r9,dword ptr [rsi]
     imul r8,r9
@@ -42,20 +42,20 @@ klr_dot_avx2:
     add rdi,4
     add rsi,4
     dec rdx
-    jmp 3b
-4:
+    jmp .Lklr_dot_tail
+.Lklr_dot_done:
     ret
 "#);
 unsafe extern "C"{fn klr_dot_avx2(a:*const i32,b:*const i32,n:usize)->i64;}
 pub(crate) fn avx2_available()->bool{
-    let max=__cpuid(0).eax;
+    let max=unsafe{__cpuid(0)}.eax;
     if max<7{return false;}
-    let c=__cpuid(1).ecx;
+    let c=unsafe{__cpuid(1)}.ecx;
     if c&((1<<27)|(1<<28))!=((1<<27)|(1<<28)){return false;}
     let lo:u32;let hi:u32;
     unsafe{asm!("xgetbv",in("ecx")0u32,out("eax")lo,out("edx")hi,options(nostack,nomem,preserves_flags));}
     let _=hi;
-    lo&6==6&&__cpuid_count(7,0).ebx&(1<<5)!=0
+    lo&6==6&&unsafe{__cpuid_count(7,0)}.ebx&(1<<5)!=0
 }
 pub(crate) fn dot(a:&[i32],b:&[i32],avx:bool)->i64{
     assert!(a.len()==b.len());
