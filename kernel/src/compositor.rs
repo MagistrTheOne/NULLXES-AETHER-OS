@@ -174,7 +174,7 @@ fn execute(s:&mut Scene){
     else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");}
     else if c==b"version"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
-    else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 32 MiB / anonymous 16 MiB");}
+    else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 64 MiB / anonymous 32 MiB");}
     else if c==b"net"{
         let mut l=Line::from(b"Status: ");let _=l.write_str(core::str::from_utf8(net_label(s)).unwrap_or(""));push(s,l);
         say(s,if s.net.level>=3{b"IPv4: 10.0.2.15 / E1000E NAT"}else{b"IPv4: not assigned"});
