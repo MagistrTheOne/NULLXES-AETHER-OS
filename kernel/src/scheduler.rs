@@ -342,6 +342,7 @@ fn idle() {
         crate::work::poll();
         crate::gpu::tensor_poll();
         crate::compositor::poll();
+        crate::graphics::poll_present();
         crate::net::poll();
         unsafe { cpu::instructions::hlt() };
     }

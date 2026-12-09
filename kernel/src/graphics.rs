@@ -75,7 +75,7 @@ impl Display {
             }
         }
         // Optional second scanout. Backbuffer has a single idle-thread owner.
-        // No renderer mutates BACK until this synchronous call returns.
+        // GPU enqueues metadata only; idle polling later snapshots dirty rows.
         let pixels=unsafe{core::slice::from_raw_parts(p,self.width as usize*self.height as usize)};
         crate::gpu::present(pixels,self.width as usize,self.height as usize,r);
     }
@@ -100,6 +100,13 @@ impl Display {
             }
         }
     }
+}
+/// Called only by the BSP idle owner, after compositor rendering.
+pub(crate) fn poll_present(){
+    let Some(d)=display()else{return;};
+    let p=BACK.0.get().cast::<u32>();
+    let pixels=unsafe{core::slice::from_raw_parts(p,d.width as usize*d.height as usize)};
+    crate::gpu::poll_present(pixels,d.width as usize,d.height as usize);
 }
 fn glyph(b:u8)->[u8;7] {
     match b {

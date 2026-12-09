@@ -453,13 +453,20 @@ fn execute(s:&mut Scene){
             ("Last render + present PIT ticks (10ms)",v.last_ticks)
         ]{let mut l=Line::EMPTY;let _=write!(l,"{}: {}",label,n);push(s,l);}
     }
+    else if c==b"presentstats"{
+        if let Some((queued,phase,submitted,completed,merged,waits))=crate::gpu::present_stats(){
+            for (label,n) in [("Pending regions",queued as u64),("Present phase",phase as u64),("Transfers submitted",submitted),("Flushes completed",completed),("Coalesced regions",merged),("Sync queue waits",waits)]{
+                let mut l=Line::EMPTY;let _=write!(l,"{}: {}",label,n);push(s,l);
+            }
+        }else{say(s,b"GPU present unavailable");}
+    }
     else if c==b"resolution"{
         if let Some(d)=graphics::display(){let mut l=Line::EMPTY;let _=write!(l,"Native framebuffer: {} x {}",d.width,d.height);push(s,l);}
     }
     else if let Some(p)=c.strip_prefix(b"font "){
         match p{b"1"=>s.font=1,b"2"=>s.font=2,b"3"=>s.font=3,_=>say(s,b"Usage: font 1|2|3")}
     }
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"open settings | tasks | chat | notifications | files");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");say(s,b"dir [PATH]  cd PATH  pwd  type PATH  echo TEXT");say(s,b"cls ver history doskey /history exit");say(s,b"md rd del ren copy SRC DEST");say(s,b"copyout copylog PID resolution font 1|2|3");say(s,b"renderstats - compositor diagnostics");say(s,b"tasklist ipconfig");say(s,b"Up/Down history; PgUp/PgDn scroll; Ctrl+Shift+C output");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"open settings | tasks | chat | notifications | files");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");say(s,b"ask3 TEXT  askgpu3 TEXT");say(s,b"chat3 PID TEXT  kill PID");say(s,b"ask4 TEXT  askgpu4 TEXT");say(s,b"askmoe TEXT  askmoegpu TEXT");say(s,b"chat4 PID TEXT");say(s,b"dir [PATH]  cd PATH  pwd  type PATH  echo TEXT");say(s,b"cls ver history doskey /history exit");say(s,b"md rd del ren copy SRC DEST");say(s,b"copyout copylog PID resolution font 1|2|3");say(s,b"renderstats / presentstats - diagnostics");say(s,b"tasklist ipconfig");say(s,b"Up/Down history; PgUp/PgDn scroll; Ctrl+Shift+C output");}
     else if c==b"version"||c==b"ver"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 3.0 GOLD");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",crate::timer::ticks()/100);push(s,l);}
     else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",crate::memory::free_count()/256);push(s,l);say(s,b"User VA 64 MiB / anonymous 32 MiB");}

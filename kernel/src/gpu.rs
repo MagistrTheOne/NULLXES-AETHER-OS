@@ -126,7 +126,35 @@ impl Capset{const EMPTY:Self=Self{id:0,version:0,size:0};}
 #[derive(Clone,Copy)]
 struct Context{pid:u64,handle:u64}
 impl Context{const EMPTY:Self=Self{pid:0,handle:0};}
-struct Gpu{tensor:tensor::Engine,compute_verified:bool,common:u64,notify:u64,dma:u64,stage_pa:u64,offered:u32,negotiated:u32,capsets:u32,known:usize,sets:[Capset;CAPSET_LIMIT],contexts:[Context;crate::scheduler::MAX],avail:u16,used:u16,fence_id:u64,width:usize,height:usize,scanout:u32,online:bool,first:bool,next:u64,resources:[Resource;crate::scheduler::MAX]}
+const PRESENT_CAP:usize=32;
+const EMPTY_RECT:Rect=Rect{x:0,y:0,w:0,h:0};
+struct Present {
+    pending:[Rect;PRESENT_CAP],len:usize,rect:[u8;16],
+    phase:u8,deadline:u64,submitted:u64,completed:u64,coalesced:u64,sync_waits:u64,
+}
+impl Present{
+    const fn new()->Self{Self{pending:[EMPTY_RECT;PRESENT_CAP],len:0,rect:[0;16],phase:0,deadline:0,submitted:0,completed:0,coalesced:0,sync_waits:0}}
+    fn add(&mut self,mut r:Rect,bounds:Rect){
+        r=r.intersect(bounds);if r.w<=0||r.h<=0{return;}
+        let mut i=0;
+        while i<self.len{
+            let overlap=r.intersect(self.pending[i]);
+            if overlap.w>0&&overlap.h>0{
+                r=r.union(self.pending[i]);self.len-=1;self.pending[i]=self.pending[self.len];i=0;
+                self.coalesced=self.coalesced.saturating_add(1);
+            }else{i+=1;}
+        }
+        // Under sustained input bound queued work; latest software frame
+        // is authoritative, so replacing pending rectangles is safe.
+        if self.len==PRESENT_CAP{self.pending[0]=bounds;self.len=1;self.coalesced=self.coalesced.saturating_add(1);}
+        else{self.pending[self.len]=r;self.len+=1;}
+    }
+    fn pop(&mut self)->Option<Rect>{
+        if self.len==0{return None;}
+        let r=self.pending[0];self.pending.copy_within(1..self.len,0);self.len-=1;Some(r)
+    }
+}
+struct Gpu{present:Present,tensor:tensor::Engine,compute_verified:bool,common:u64,notify:u64,dma:u64,stage_pa:u64,offered:u32,negotiated:u32,capsets:u32,known:usize,sets:[Capset;CAPSET_LIMIT],contexts:[Context;crate::scheduler::MAX],avail:u16,used:u16,fence_id:u64,width:usize,height:usize,scanout:u32,online:bool,first:bool,next:u64,resources:[Resource;crate::scheduler::MAX]}
 impl Gpu{
     fn quarantine(&mut self){
         self.online=false;
@@ -138,7 +166,19 @@ impl Gpu{
         self.exchange(kind,0,body,expected,minimum).map(|_|())
     }
     fn exchange(&mut self,kind:u32,ctx:u32,body:&[u8],expected:u32,minimum:usize)->Result<usize,&'static str>{
-        if !self.online||body.len()>RESP-REQ-24||!(24..=RESP_CAP).contains(&minimum){return Err("GPU command bounds/offline");}
+        // Legacy synchronous compute/resource users share one descriptor
+        // pair. Retire an outstanding scanout command before reusing it.
+        if matches!(self.present.phase,1|3){
+            self.present.sync_waits=self.present.sync_waits.saturating_add(1);
+            self.wait_exchange(OK_NODATA,24)?;
+            self.present_advance();
+        }
+        if !(24..=RESP_CAP).contains(&minimum){return Err("GPU response bounds");}
+        self.begin_exchange(kind,ctx,body)?;
+        self.wait_exchange(expected,minimum)
+    }
+    fn begin_exchange(&mut self,kind:u32,ctx:u32,body:&[u8])->Result<(),&'static str>{
+        if !self.online||body.len()>RESP-REQ-24||self.avail!=self.used{return Err("GPU command bounds/offline/busy");}
         let p=ctrl();self.fence_id=self.fence_id.checked_add(1).ok_or("fence exhausted")?;
         for i in REQ..REQ+24+body.len(){write8(p,i,0);}
         for i in RESP..RESP+RESP_CAP{write8(p,i,0);}
@@ -154,7 +194,15 @@ impl Gpu{
         self.avail=self.avail.wrapping_add(1);write16(p,AVAIL+2,self.avail);
         fence(Ordering::SeqCst);
         write16(self.notify as *mut u8,0,0); // notify controlq index 0
-        if !until(||read16(p,USED+2)!=self.used){self.quarantine();return Err("GPU fence timeout");}
+        Ok(())
+    }
+    fn wait_exchange(&mut self,expected:u32,minimum:usize)->Result<usize,&'static str>{
+        if !until(||read16(ctrl(),USED+2)!=self.used){self.quarantine();return Err("GPU fence timeout");}
+        self.finish_exchange(expected,minimum)
+    }
+    fn finish_exchange(&mut self,expected:u32,minimum:usize)->Result<usize,&'static str>{
+        let p=ctrl();
+        if read16(p,USED+2)==self.used{return Err("GPU completion not ready");}
         fence(Ordering::SeqCst);
         let elem=USED+4+8*(self.used as usize%QUEUE);
         self.used=self.used.wrapping_add(1);
@@ -259,7 +307,7 @@ fn attach(mapper:&mut Mapper,dev:Device)->Result<Gpu,&'static str>{
     }
     fence(Ordering::SeqCst);write16(p,28,1);
     write8(p,20,ACK|DRIVER|FEATURES_OK|DRIVER_OK);
-    let mut gpu=Gpu{tensor:tensor::Engine::new(tensor_pa,weight_pa),compute_verified:false,common:c,notify:doorbell,dma,stage_pa,offered,negotiated,capsets,known:0,sets:[Capset::EMPTY;CAPSET_LIMIT],contexts:[Context::EMPTY;crate::scheduler::MAX],avail:0,used:0,fence_id:0,width:0,height:0,scanout:0,online:true,first:true,next:1,resources:[Resource::EMPTY;crate::scheduler::MAX]};
+    let mut gpu=Gpu{present:Present::new(),tensor:tensor::Engine::new(tensor_pa,weight_pa),compute_verified:false,common:c,notify:doorbell,dma,stage_pa,offered,negotiated,capsets,known:0,sets:[Capset::EMPTY;CAPSET_LIMIT],contexts:[Context::EMPTY;crate::scheduler::MAX],avail:0,used:0,fence_id:0,width:0,height:0,scanout:0,online:true,first:true,next:1,resources:[Resource::EMPTY;crate::scheduler::MAX]};
     if let Err(e)=gpu.prepare(pixels){gpu.quarantine();return Err(e);}
     if gpu.negotiated&VIRGL!=0{
         if let Err(e)=gpu.enumerate_capsets(){gpu.quarantine();return Err(e);}
@@ -273,7 +321,7 @@ pub(crate) fn initialize(mapper:&mut Mapper){
         Ok(gpu)=>{
             let accelerated=gpu.negotiated&VIRGL!=0;
             unsafe{*GPU.0.get()=Some(gpu);}
-            debug::write(b"AETHER VIRTIO GPU 2D DRIVER ONLINE\n");
+            debug::write(b"AETHER VIRTIO GPU 2D DRIVER ONLINE\nAETHER GPU ASYNC PRESENT QUEUE ONLINE\n");
             debug::write(b"AETHER GPU OFFSCREEN RESOURCE SERVICE ONLINE\n");
             if accelerated{debug::write(b"AETHER GPU VIRGL CONTEXT TRANSPORT ONLINE\n");}
             else{debug::write(b"AETHER GPU COMPUTE BACKEND UNAVAILABLE 2D ONLY\n");}
@@ -283,8 +331,8 @@ pub(crate) fn initialize(mapper:&mut Mapper){
         Err(e)=>{debug::write(b"AETHER VIRTIO GPU UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");}
     }
 }
-/// Single trusted compositor owns source and backing. Copy native-resolution
-/// dirty rows directly; nearest-neighbor is only a mismatched-size fallback.
+/// Software framebuffer remains authoritative. Queue only damage metadata;
+/// no pointer into the compositor is retained, no fence is awaited here.
 pub(crate) fn present(source:&[u32],w:usize,h:usize,dirty:Rect){
     if w==0||h==0||w.checked_mul(h)!=Some(source.len())||dirty.w<=0||dirty.h<=0{return;}
     let _guard=IrqGuard::new();
@@ -293,31 +341,74 @@ pub(crate) fn present(source:&[u32],w:usize,h:usize,dirty:Rect){
     let x0=(dirty.x.max(0)as usize*g.width/w).min(g.width);
     let y0=(dirty.y.max(0)as usize*g.height/h).min(g.height);
     let x1=((dirty.x+dirty.w).max(0)as usize*g.width).div_ceil(w).min(g.width);
-    let y1=((dirty.y+dirty.h).max(0)as usize*g.height).div_ceil(h).min(g.height);
+    let y1=((dirty.y+dirty.h).max(0)as usize*g.height/h).div_ceil(h).min(g.height);
     if x0>=x1||y0>=y1{return;}
-    if w==g.width&&h==g.height{
-        for y in y0..y1{
-            unsafe{ptr::copy_nonoverlapping(source.as_ptr().add(y*w+x0),backing().cast::<u32>().add(y*w+x0),x1-x0);}
-        }
-    }else{
-    for y in y0..y1{
-        for x in x0..x1{
-            let c=source[(y*h/g.height)*w+x*w/g.width];
-            unsafe{backing().cast::<u32>().add(y*g.width+x).write(c&0xffffff);}
+    g.present.add(Rect{x:x0 as i32,y:y0 as i32,w:(x1-x0)as i32,h:(y1-y0)as i32},
+        Rect{x:0,y:0,w:g.width as i32,h:g.height as i32});
+}
+impl Gpu{
+    fn present_advance(&mut self){
+        if self.present.phase==1{self.present.phase=2;}
+        else if self.present.phase==3{
+            self.present.phase=0;self.present.completed=self.present.completed.saturating_add(1);
+            if self.first{self.first=false;debug::write(b"AETHER GPU COMPOSITOR SCANOUT PASS\n");}
         }
     }
-    }
-    fence(Ordering::SeqCst);
-    let mut rect=[0;16];put32(&mut rect,0,x0 as u32);put32(&mut rect,4,y0 as u32);
-    put32(&mut rect,8,(x1-x0)as u32);put32(&mut rect,12,(y1-y0)as u32);
-    let offset=((y0*g.width+x0)*4)as u64;
-    if let Err(e)=g.transfer(rect,offset).and_then(|()|g.flush(rect)){
-        g.quarantine();debug::write(b"AETHER GPU PRESENT UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");
-    }else if g.first{
-        g.first=false;debug::write(b"AETHER GPU COMPOSITOR SCANOUT PASS\n");
+    fn poll_scanout(&mut self,source:&[u32],w:usize,h:usize,now:u64)->Result<(),&'static str>{
+        // One hardware command owns the control DMA descriptors at a time.
+        // Backing is immutable from transfer publication until flush completion.
+        // Complete already-ready work without spinning, bounded per idle pass.
+        for _ in 0..8{
+            if matches!(self.present.phase,1|3){
+                if read16(ctrl(),USED+2)==self.used{
+                    if now.wrapping_sub(self.present.deadline)<(1u64<<63){return Err("GPU async present timeout");}
+                    return Ok(());
+                }
+                self.finish_exchange(OK_NODATA,24)?;self.present_advance();
+            }
+            if self.present.phase==2{
+                let mut b=[0;24];b[..16].copy_from_slice(&self.present.rect);put32(&mut b,16,RESOURCE);
+                self.begin_exchange(0x0104,0,&b)?;
+                self.present.phase=3;self.present.deadline=now.wrapping_add(200);
+                continue;
+            }
+            let Some(r)=self.present.pop()else{return Ok(());};
+            let (x0,y0,x1,y1)=(r.x as usize,r.y as usize,(r.x+r.w)as usize,(r.y+r.h)as usize);
+            if w==self.width&&h==self.height{
+                for y in y0..y1{
+                    unsafe{ptr::copy_nonoverlapping(source.as_ptr().add(y*w+x0),backing().cast::<u32>().add(y*w+x0),x1-x0);}
+                }
+            }else{
+                for y in y0..y1{for x in x0..x1{
+                    let c=source[(y*h/self.height)*w+x*w/self.width];
+                    unsafe{backing().cast::<u32>().add(y*self.width+x).write(c&0xffffff);}
+                }}
+            }
+            let mut rect=[0;16];put32(&mut rect,0,x0 as u32);put32(&mut rect,4,y0 as u32);
+            put32(&mut rect,8,(x1-x0)as u32);put32(&mut rect,12,(y1-y0)as u32);
+            let mut b=[0;32];b[..16].copy_from_slice(&rect);
+            b[16..24].copy_from_slice(&(((y0*self.width+x0)*4)as u64).to_le_bytes());put32(&mut b,24,RESOURCE);
+            self.begin_exchange(0x0105,0,&b)?;
+            self.present.rect=rect;self.present.phase=1;self.present.deadline=now.wrapping_add(200);
+            self.present.submitted=self.present.submitted.saturating_add(1);
+        }
+        Ok(())
     }
 }
-
+pub(crate) fn poll_present(source:&[u32],w:usize,h:usize){
+    if w==0||h==0||w.checked_mul(h)!=Some(source.len()){return;}
+    let _g=IrqGuard::new();
+    let Some(g)=(unsafe{&mut *GPU.0.get()}).as_mut()else{return;};
+    if !g.online{return;}
+    if let Err(e)=g.poll_scanout(source,w,h,crate::timer::ticks()){
+        g.quarantine();debug::write(b"AETHER GPU ASYNC PRESENT UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");
+    }
+}
+pub(crate) fn present_stats()->Option<(usize,u8,u64,u64,u64,u64)>{
+    let _g=IrqGuard::new();
+    let g=(unsafe{&*GPU.0.get()}).as_ref()?;
+    Some((g.present.len,g.present.phase,g.present.submitted,g.present.completed,g.present.coalesced,g.present.sync_waits))
+}
 
 impl Gpu{
     fn resource_id(slot:usize)->u32{2+slot as u32}
