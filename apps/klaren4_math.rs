@@ -232,7 +232,7 @@ impl Gpu{
     fn packed_linear(&mut self,key:usize,data:&[u8],dtype:u16,scale:i32,x:&[i32],out:&mut[i32])->R<()>{
         let k=x.len();let rows=out.len();
         if !matches!(dtype,2|3)||k==0||k>256||rows==0||rows>512||scale<=0||
-            data.len()!=if dtype==2{rows*k}else{(rows*k).div_ceil(2)}{return Err("packed matrix shape");}
+            data.len()!=(if dtype==2{rows*k}else{(rows*k).div_ceil(2)}){return Err("packed matrix shape");}
         self.ensure_resident()?;
         let stride=k.div_ceil(if dtype==2{4}else{8})*4;
         let tile=SLOT_BYTES/stride;
