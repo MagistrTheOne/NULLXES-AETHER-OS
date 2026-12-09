@@ -3,6 +3,7 @@ use crate::{memory::vmm::{Mapper, AddressSpace}, user::USER_BASE};
 const PAGE: u64 = 4096;
 const END: u64 = USER_BASE + 0x20_0000;
 const STACK_PAGES:u64=4;
+const DISK_STACK_PAGES:u64=16;
 pub(crate) struct Loaded { pub space: AddressSpace, pub entry: u64, pub stack: u64 }
 fn u16at(b: &[u8], p: usize) -> u16 { u16::from_le_bytes([b[p], b[p+1]]) }
 fn u32at(b: &[u8], p: usize) -> u32 { u32::from_le_bytes(b[p..p+4].try_into().unwrap()) }
@@ -12,7 +13,7 @@ struct Segment { offset: u64, va: u64, file: u64, mem: u64, flags: u32 }
 const EMPTY: Segment = Segment { offset: 0, va: 0, file: 0, mem: 0, flags: 0 };
 
 pub(crate) fn load(mapper:&mut Mapper,bytes:&[u8])->Result<Loaded,&'static str>{
-    load_at(mapper,bytes,END)
+    load_at(mapper,bytes,END,STACK_PAGES)
 }
 pub(crate) fn load_disk(mapper:&mut Mapper,bytes:&[u8])->Result<Loaded,&'static str>{
     let mut top=END;
@@ -23,10 +24,10 @@ pub(crate) fn load_disk(mapper:&mut Mapper,bytes:&[u8])->Result<Loaded,&'static 
             if ok!=0{top=END-(value&15)*PAGE;break;}
         }
     }
-    load_at(mapper,bytes,top)
+    load_at(mapper,bytes,top,DISK_STACK_PAGES)
 }
-fn load_at(mapper:&mut Mapper,bytes:&[u8],stack_top:u64)->Result<Loaded,&'static str>{
-    let stack_start=stack_top-STACK_PAGES*PAGE;
+fn load_at(mapper:&mut Mapper,bytes:&[u8],stack_top:u64,stack_pages:u64)->Result<Loaded,&'static str>{
+    let stack_start=stack_top-stack_pages*PAGE;
     let guard=stack_start-PAGE;
     if bytes.len() < 64 || &bytes[..7] != b"\x7fELF\x02\x01\x01" ||
         u16at(bytes, 16) != 2 || u16at(bytes, 18) != 62 || u32at(bytes, 20) != 1 ||
