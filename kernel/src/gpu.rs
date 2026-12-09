@@ -9,8 +9,8 @@ mod tensor;
 pub(crate) use tensor::{tensor_dispatch,tensor_poll,tensor_pending,shell_buffer,shell_submit,shell_job,shell_tensor_status,shell_cancel,shell_fp,shell_fp_integer,shell_batch,shell_dot_batch};
 
 const PAGE:usize=4096;
-const WIDTH:usize=800;
-const HEIGHT:usize=600;
+const WIDTH:usize=2560;
+const HEIGHT:usize=1440;
 const PIXEL_BYTES:usize=WIDTH*HEIGHT*4;
 const ALLOC_BYTES:usize=PIXEL_BYTES.div_ceil(PAGE)*PAGE;
 const QUEUE:usize=8;
@@ -186,7 +186,11 @@ impl Gpu{
             if read32(p,off+16)==1&&w>=320&&h>=240{selected=Some((i,w,h));break;}
         }
         let (index,w,h)=selected.ok_or("no enabled virtio scanout")?;
-        self.scanout=index as u32;self.width=w.min(WIDTH);self.height=h.min(HEIGHT);
+        self.scanout=index as u32;
+        // Match the compositor's actual pixel grid; do not shrink it to 800x600.
+        let (w,h)=crate::graphics::display().map_or((w,h),|d|(d.width as usize,d.height as usize));
+        self.width=w.min(WIDTH);self.height=h.min(HEIGHT);
+        debug::write(b"AETHER GPU NATIVE RESOLUTION SCANOUT\n");
         debug::write(b"AETHER VIRTIO GPU DISPLAY INFO PASS\n");
         let mut b=[0;16];put32(&mut b,0,RESOURCE);put32(&mut b,4,2); // B8G8R8X8_UNORM
         put32(&mut b,8,self.width as u32);put32(&mut b,12,self.height as u32);
@@ -291,11 +295,17 @@ pub(crate) fn present(source:&[u32],w:usize,h:usize,dirty:Rect){
     let x1=((dirty.x+dirty.w).max(0)as usize*g.width).div_ceil(w).min(g.width);
     let y1=((dirty.y+dirty.h).max(0)as usize*g.height).div_ceil(h).min(g.height);
     if x0>=x1||y0>=y1{return;}
+    if w==g.width&&h==g.height{
+        for y in y0..y1{
+            unsafe{ptr::copy_nonoverlapping(source.as_ptr().add(y*w+x0),backing().cast::<u32>().add(y*w+x0),x1-x0);}
+        }
+    }else{
     for y in y0..y1{
         for x in x0..x1{
             let c=source[(y*h/g.height)*w+x*w/g.width];
             unsafe{backing().cast::<u32>().add(y*g.width+x).write(c&0xffffff);}
         }
+    }
     }
     fence(Ordering::SeqCst);
     let mut rect=[0;16];put32(&mut rect,0,x0 as u32);put32(&mut rect,4,y0 as u32);
