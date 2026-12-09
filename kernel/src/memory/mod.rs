@@ -36,6 +36,8 @@ struct FrameState {
     next: usize,
     managed: u64,
     free: u64,
+    high_managed:u64,
+    high_free:u64,
     initialized: bool,
 }
 
@@ -47,6 +49,8 @@ impl FrameState {
             next: 1,
             managed: 0,
             free: 0,
+            high_managed:0,
+            high_free:0,
             initialized: false,
         }
     }
@@ -62,6 +66,7 @@ impl FrameState {
             *slot |= mask;
             self.managed += 1;
             self.free += 1;
+            if frame>=DMA32_FRAMES{self.high_managed+=1;self.high_free+=1;}
         }
     }
 
@@ -72,6 +77,7 @@ impl FrameState {
             *slot &= !mask;
             self.managed -= 1;
             self.free -= 1;
+            if frame>=DMA32_FRAMES{self.high_managed-=1;self.high_free-=1;}
         }
     }
 }
@@ -220,7 +226,7 @@ pub(crate) unsafe fn initialize(info: &AetherBootInfo) -> Result<(), &'static st
     number(b"AETHER PHYSICAL FRAMES FREE: ", state.free);
     number(b"AETHER PHYSICAL FRAMES RESERVED: ", FRAME_COUNT as u64 - state.managed);
     number(b"AETHER PHYSICAL FRAMES MANAGED: ", state.managed);
-    number(b"AETHER PMM HIGH FRAMES MANAGED: ",state.eligible[DMA32_FRAMES/64..].iter().map(|v|u64::from(v.count_ones())).sum());
+    number(b"AETHER PMM HIGH FRAMES MANAGED: ",state.high_managed);
     Ok(())
 }
 
@@ -240,6 +246,7 @@ pub(crate) fn allocate_user_frame()->Option<u64>{
     allocate_zone(state,DMA32_FRAMES/64,BITMAP_WORDS).or_else(||allocate_zone(state,0,DMA32_FRAMES/64))
 }
 fn allocate_zone(state:&mut FrameState,first:usize,end:usize)->Option<u64>{
+    if first==DMA32_FRAMES/64&&state.high_free==0||first==0&&state.free==state.high_free{return None;}
     let start=if (first..end).contains(&(state.next/64)){state.next/64}else{first};
     for off in 0..end-first{
         let i=first+(start-first+off)%(end-first);
@@ -248,6 +255,7 @@ fn allocate_zone(state:&mut FrameState,first:usize,end:usize)->Option<u64>{
         if available==0{continue;}
         let bit=available.trailing_zeros()as usize;let frame=i*64+bit;
         state.allocated[i]|=1u64<<bit;state.free-=1;
+        if frame>=DMA32_FRAMES{state.high_free-=1;}
         state.next=(frame+1)%FRAME_COUNT;return Some(frame as u64*PAGE_SIZE);
     }None
 }
@@ -275,6 +283,7 @@ pub(crate) fn free_frame(address: u64) -> Result<(), &'static str> {
     }
     state.allocated[slot] &= !mask;
     state.free += 1;
+    if frame>=DMA32_FRAMES{state.high_free+=1;}
     Ok(())
 }
 
@@ -294,9 +303,5 @@ pub(crate) fn desktop_counts() -> Option<(u64,u64,u64)> {
 
 pub(crate) fn high_counts()->(u64,u64){
     let _g=PMM_LOCK.lock();let s=unsafe{&*PMM.0.get()};
-    let mut total=0;let mut free=0;
-    for i in DMA32_FRAMES/64..BITMAP_WORDS{
-        total+=u64::from(s.eligible[i].count_ones());
-        free+=u64::from((s.eligible[i]&!s.allocated[i]).count_ones());
-    }(total,free)
+    (s.high_managed,s.high_free)
 }
