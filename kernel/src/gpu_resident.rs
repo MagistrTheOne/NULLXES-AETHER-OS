@@ -2,7 +2,7 @@
 use super::*;
 pub(in crate::gpu) const WEIGHT_CAP:usize=256*1024;
 pub(in crate::gpu) const WEIGHT_BYTES:usize=SLOTS*WEIGHT_CAP;
-const OUT:usize=2048;
+const OUT:usize=16384;
 pub(super) const Q8:u32=7;
 pub(super) const Q4:u32=8;
 #[repr(C,align(4096))]
@@ -13,9 +13,9 @@ fn weights(slot:usize)->*mut u8{unsafe{weight_ptr().add(slot*WEIGHT_CAP)}}
 fn rid(slot:usize)->u32{0x3000+slot as u32}
 #[derive(Clone,Copy)]
 pub(super) struct Resident{
-    open:bool,shaders:u8,offset:usize,rows:usize,cols:usize,stride:usize,
+    open:bool,shaders:u8,offset:usize,rows:usize,cols:usize,stride:usize,rhs:usize,
 }
-impl Resident{pub(super) const EMPTY:Self=Self{open:false,shaders:0,offset:0,rows:0,cols:0,stride:0};}
+impl Resident{pub(super) const EMPTY:Self=Self{open:false,shaders:0,offset:0,rows:0,cols:0,stride:0,rhs:0};}
 const SOURCE:&str=r#"COMP
 PROPERTY CS_FIXED_BLOCK_WIDTH 1
 PROPERTY CS_FIXED_BLOCK_HEIGHT 1
@@ -25,10 +25,15 @@ DCL BUFFER[1]
 DCL SV[0], BLOCK_ID
 DCL TEMP[0..6]
 IMM[0] UINT32 {0, 1, 4, 16}
-IMM[1] UINT32 {2, 3, 8, 2048}
+IMM[1] UINT32 {2, 3, 8, 16384}
 LOAD TEMP[0], BUFFER[0], IMM[0].xxxx
-UMUL TEMP[5].x, SV[0].xxxx, TEMP[0].yyyy
+UDIV TEMP[5].x, SV[0].xxxx, TEMP[0].wwww
+UMOD TEMP[5].y, SV[0].xxxx, TEMP[0].wwww
+UMUL TEMP[5].x, TEMP[5].xxxx, TEMP[0].yyyy
 UADD TEMP[5].x, TEMP[5].xxxx, TEMP[0].xxxx
+UMUL TEMP[5].y, TEMP[5].yyyy, TEMP[0].zzzz
+UMUL TEMP[5].y, TEMP[5].yyyy, IMM[0].zzzz
+UADD TEMP[5].y, TEMP[5].yyyy, IMM[0].wwww
 MOV TEMP[1].x, IMM[0].xxxx
 MOV TEMP[2].x, IMM[0].xxxx
 BGNLOOP
@@ -45,7 +50,7 @@ UMUL TEMP[3].x, TEMP[3].xxxx, IMM[1].zzzz
 IBFE TEMP[4].x, TEMP[4].xxxx, TEMP[3].xxxx, IMM[1].zzzz
 I2F TEMP[4].x, TEMP[4].xxxx
 UMUL TEMP[3].x, TEMP[1].xxxx, IMM[0].zzzz
-UADD TEMP[3].x, TEMP[3].xxxx, IMM[0].wwww
+UADD TEMP[3].x, TEMP[3].xxxx, TEMP[5].yyyy
 LOAD TEMP[6].x, BUFFER[0], TEMP[3].xxxx
 MUL TEMP[4].x, TEMP[4].xxxx, TEMP[6].xxxx
 ADD TEMP[2].x, TEMP[2].xxxx, TEMP[4].xxxx
@@ -71,7 +76,7 @@ impl Gpu{
     pub(super) fn resident_open(&mut self,slot:usize)->Result<u64,i64>{
         self.tensor_idle(slot)?;
         if self.tensor.resident[slot].open{return Err(-16);}
-        if self.tensor.buffers[slot].bytes<4096||self.renderer_caps()?.ssbo<2{return Err(-95);}
+        if self.tensor.buffers[slot].bytes<OUT+4||self.renderer_caps()?.ssbo<2{return Err(-95);}
         let mut r=[0;48];
         for(i,v)in [rid(slot),0,FORMAT_R8,SHADER_BUFFER,WEIGHT_CAP as u32,1,1,1,0,0,0,0].into_iter().enumerate(){put32(&mut r,4*i,v);}
         let mut a=[0;24];put32(&mut a,0,rid(slot));put32(&mut a,4,1);
@@ -107,20 +112,21 @@ impl Gpu{
         self.resident_range(slot,rid(slot),true,off,n)?;
         debug::write(b"AETHER GPU RESIDENT WEIGHT UPLOAD\n");Ok(n as u64)
     }
-    pub(super) fn resident_submit(&mut self,slot:usize,off:u64,rows:u64,cols:u64,dtype:u64)->Result<u64,i64>{
+    pub(super) fn resident_submit(&mut self,slot:usize,off:u64,rows:u64,cols:u64,dtype:u64,rhs:u64)->Result<u64,i64>{
         self.tensor_idle(slot)?;
         if !self.tensor.resident[slot].open{return Err(-9);}
         if !matches!(dtype,2|3)||rows==0||rows>512||cols==0||cols>256||off%4!=0||
-           rows>u64::from(self.tensor.buffers[slot].max_grid){return Err(-22);}
+           rhs==0||rhs>8||rows*rhs>u64::from(self.tensor.buffers[slot].max_grid)||
+           OUT+4*(rows*rhs)as usize>self.tensor.buffers[slot].bytes{return Err(-22);}
         let stride=cols.div_ceil(if dtype==2{4}else{8})*4;
         if off.checked_add(rows*stride).is_none_or(|v|v>WEIGHT_CAP as u64){return Err(-22);}
-        for i in 0..cols as usize{
+        for i in 0..(cols*rhs)as usize{
             let v=read32(page(slot),16+i*4);
             if !finite(v)||v&0x7fffffff>0x42800000{return Err(-22);}
         }
         let h=self.tensor_handle()?;let r=&mut self.tensor.resident[slot];
-        r.offset=off as usize;r.rows=rows as usize;r.cols=cols as usize;r.stride=stride as usize;
-        self.tensor.buffers[slot].job=Job{handle:h,op:if dtype==2{Q8}else{Q4},records:rows as usize,state:QUEUED,..Job::EMPTY};
+        r.offset=off as usize;r.rows=rows as usize;r.cols=cols as usize;r.stride=stride as usize;r.rhs=rhs as usize;
+        self.tensor.buffers[slot].job=Job{handle:h,op:if dtype==2{Q8}else{Q4},records:(rows*rhs)as usize,state:QUEUED,..Job::EMPTY};
         debug::write(b"AETHER GPU RESIDENT GEMV QUEUED\n");Ok(h)
     }
     pub(super) fn resident_execute(&mut self,slot:usize,op:u32)->Result<([u32;4],bool),i64>{
@@ -131,28 +137,29 @@ impl Gpu{
         if r.shaders&bit==0{
             let mut source=[0u8;2048];let n=SOURCE.len();source[..n].copy_from_slice(SOURCE.as_bytes());
             if op==Q4{
-                let anchor=b"{2, 3, 8, 2048}";
+                let anchor=b"{2, 3, 8, 16384}";
                 let i=source[..n].windows(anchor.len()).position(|v|v==anchor).ok_or(-22i64)?;
-                source[i..i+anchor.len()].copy_from_slice(b"{3, 7, 4, 2048}");
+                source[i..i+anchor.len()].copy_from_slice(b"{3, 7, 4, 16384}");
             }
             let mut e=Encoder::new();e.shader_handle(shader(op),&source[..n+1])?;
             self.tensor_send(slot,&e)?;
             self.tensor.resident[slot].shaders|=bit;
         }
-        for(i,v)in [r.offset,r.stride,r.cols,0].into_iter().enumerate(){write32(page(slot),i*4,v as u32);}
-        for i in 0..r.rows{write32(page(slot),OUT+i*4,POISON);}
+        for(i,v)in [r.offset,r.stride,r.cols,r.rhs].into_iter().enumerate(){write32(page(slot),i*4,v as u32);}
+        let count=r.rows*r.rhs;
+        for i in 0..count{write32(page(slot),OUT+i*4,POISON);}
         // Separate resource: no packed-weight upload on this path.
-        self.resident_range(slot,res(slot),true,0,16+r.cols*4)?;
-        self.resident_range(slot,res(slot),true,OUT,r.rows*4)?;
+        self.resident_range(slot,res(slot),true,0,16+r.cols*r.rhs*4)?;
+        self.resident_range(slot,res(slot),true,OUT,count*4)?;
         let mut e=Encoder::new();
         e.cmd(31,0,&[shader(op),COMPUTE_STAGE])?;
         e.cmd(34,0,&[COMPUTE_STAGE,0,0,self.tensor.buffers[slot].bytes as u32,res(slot),0,WEIGHT_CAP as u32,rid(slot)])?;
-        e.cmd(37,0,&[1,1,1,r.rows as u32,1,1,0,0])?;
+        e.cmd(37,0,&[1,1,1,count as u32,1,1,0,0])?;
         e.cmd(36,0,&[0xfff])?;
         self.tensor_send(slot,&e)?;
-        self.resident_range(slot,res(slot),false,OUT,r.rows*4)?;
-        if (0..r.rows).any(|i|!finite(read32(page(slot),OUT+i*4))){return Err(-5);}
-        let first=core::array::from_fn(|i|if i<r.rows{read32(page(slot),OUT+i*4)}else{0});
+        self.resident_range(slot,res(slot),false,OUT,count*4)?;
+        if (0..count).any(|i|!finite(read32(page(slot),OUT+i*4))){return Err(-5);}
+        let first=core::array::from_fn(|i|if i<count{read32(page(slot),OUT+i*4)}else{0});
         debug::write(if op==Q8{b"AETHER GPU RESIDENT INT8 GEMV READBACK\n"}else{b"AETHER GPU RESIDENT INT4 GEMV READBACK\n"});
         Ok((first,false))
     }
