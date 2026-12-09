@@ -171,7 +171,7 @@ fn execute(s:&mut Scene){
     s.command_len=0;refresh(s);
     let c=command.bytes();
     if c==b"clear"{s.lines=[Line::EMPTY;12];s.line_count=0;}
-    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");}
+    else if c==b"help"{say(s,b"help version uptime mem net clear");say(s,b"ls /disk  cat PATH  mkdir PATH  touch PATH");say(s,b"write PATH TEXT  rm PATH");say(s,b"mv OLD NEW  chmod MODE PATH");say(s,b"exec /disk/apps/panel.elf  ps  kill PID");say(s,b"cpu  shm  gpu  dot ap 1 2 3 4  jobs  jobcancel");say(s,b"matmul ap 2 1 2 3 4 5 6 7 8");say(s,b"gpucaps gpuctx gpuclose");say(s,b"gpufeatures gpuclear gpuadd");say(s,b"gpubuf gpubufclose gputensor");say(s,b"gpumat gpufmat gpufadd gpufmul");say(s,b"gpujobs gpucancel gpubatch N");say(s,b"gpubatchdot N");say(s,b"klaren  klrlog PID");say(s,b"ask TEXT  askgpu TEXT");}
     else if c==b"version"{say(s,b"NULLXES AETHER OS / x86_64");say(s,b"Native Rust shell / Composer 2.5");}
     else if c==b"uptime"{let mut l=Line::EMPTY;let _=write!(l,"Uptime: {} s",s.ticks/100);push(s,l);}
     else if c==b"mem"{let mut l=Line::EMPTY;let _=write!(l,"PMM free: {} MiB",s.free/256);push(s,l);say(s,b"User VA 32 MiB / anonymous 16 MiB");}
@@ -227,6 +227,12 @@ fn execute(s:&mut Scene){
         }
         push(s,l);
     }
+    else if let Some(n)=c.strip_prefix(b"gpubatchdot "){
+        let res=core::str::from_utf8(n).ok().and_then(|v|v.parse::<u64>().ok()).ok_or(-22i64).and_then(crate::gpu::shell_dot_batch);
+        let mut l=Line::EMPTY;
+        match res{Ok(h)=>{let _=write!(l,"GPU dot batch {} queued.",h);},Err(e)=>{let _=write!(l,"GPU dot errno {}",e);}}
+        push(s,l);
+    }
     else if let Some(n)=c.strip_prefix(b"gpubatch "){
         let res=core::str::from_utf8(n).ok().and_then(|v|v.parse::<u64>().ok()).ok_or(-22i64).and_then(crate::gpu::shell_batch);
         let mut l=Line::EMPTY;
@@ -245,7 +251,7 @@ fn execute(s:&mut Scene){
                     if matches!(j.op,1|2)&&i%2==1{push(s,l);l=Line::EMPTY;}
                 }
                 if !matches!(j.op,1|2){push(s,l);}
-                                if j.op==5{let mut l=Line::EMPTY;let _=write!(l,"Batch: {} records / {} values",j.records,j.records*4);push(s,l);}
+                                if matches!(j.op,5|6){let mut l=Line::EMPTY;let _=write!(l,"Batch: {} records / {} values",j.records,j.records*4);push(s,l);}
                 say(s,if j.exact{b"Exact reference match"}else{b"FP32 readback / no exact reference"});
             }
             Ok(None)=>say(s,b"No GPU shell job"),
