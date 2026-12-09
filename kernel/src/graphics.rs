@@ -45,6 +45,7 @@ impl Display {
     pub(crate) fn bounds(self)->Rect{Rect{x:0,y:0,w:self.width,h:self.height}}
     pub(crate) fn fill(self,rect:Rect,clip:Rect,rgb:u32){
         let r=rect.intersect(clip).intersect(self.bounds());
+        if r.w<=0||r.h<=0{return;}
         let p=BACK.0.get().cast::<u32>();
         for y in r.y..r.y+r.h {
             for x in r.x..r.x+r.w {
@@ -55,6 +56,7 @@ impl Display {
     pub(crate) fn blit(self,x:i32,y:i32,w:usize,h:usize,pixels:&[u32],clip:Rect){
         if w==0||h==0||w>2560||h>1440||w.checked_mul(h)!=Some(pixels.len()){return;}
         let r=Rect{x,y,w:w as i32,h:h as i32}.intersect(clip).intersect(self.bounds());
+        if r.w<=0||r.h<=0{return;}
         let p=BACK.0.get().cast::<u32>();
         for row in r.y..r.y+r.h{
             for col in r.x..r.x+r.w{
@@ -78,12 +80,21 @@ impl Display {
         crate::gpu::present(pixels,self.width as usize,self.height as usize,r);
     }
     pub(crate) fn text(self,x:i32,y:i32,bytes:&[u8],scale:i32,color:u32,clip:Rect){
+        if scale<=0||bytes.is_empty(){return;}
+        let clip=clip.intersect(self.bounds());
+        let advance=6*scale;let glyph_w=5*scale;let glyph_h=7*scale;
+        if clip.w<=0||clip.h<=0||y>=clip.y+clip.h||y.saturating_add(glyph_h)<=clip.y||
+            x>=clip.x+clip.w||x.saturating_add((bytes.len().min(i32::MAX as usize)as i32).saturating_mul(advance))<=clip.x{return;}
         for (i,ch) in bytes.utf8_chunks().flat_map(|part|part.valid().chars().chain((!part.invalid().is_empty()).then_some('�'))).enumerate() {
+            let gx=x.saturating_add((i as i32).saturating_mul(advance));
+            if gx>=clip.x+clip.w{break;}if gx.saturating_add(glyph_w)<=clip.x{continue;}
             let glyph=match ch {'—'=>[0,0,0,31,0,0,0],'Æ'=>[15,20,20,31,20,20,23],ch if ch.is_ascii()=>glyph(ch as u8),_=>[31,17,21,17,21,17,31]};
             for (row,&bits) in glyph.iter().enumerate() {
+                let gy=y+row as i32*scale;
+                if gy>=clip.y+clip.h||gy+scale<=clip.y{continue;}
                 for col in 0..5 {
                     if bits&(1<<(4-col))!=0 {
-                        self.fill(Rect{x:x+(i as i32*6+col)*scale,y:y+row as i32*scale,w:scale,h:scale},clip,color);
+                        self.fill(Rect{x:gx+col*scale,y:gy,w:scale,h:scale},clip,color);
                     }
                 }
             }
