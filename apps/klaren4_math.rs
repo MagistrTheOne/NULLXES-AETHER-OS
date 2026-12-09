@@ -267,7 +267,7 @@ impl Gpu{
             let job=checked(syscall5(65,self.handle,(slot*SLOT_BYTES)as u64,count as u64,k as u64,u64::from(dtype)))? as u64;
             self.wait_job(job)?;
             let wire=&mut self.work.bytes()[..count*4];
-            if checked(syscall4(54,self.handle,2048,wire.as_mut_ptr()as u64,wire.len()as u64))?!=wire.len(){return Err("GEMV readback short");}
+            if checked(syscall4(54,self.handle,16384,wire.as_mut_ptr()as u64,wire.len()as u64))?!=wire.len(){return Err("GEMV readback short");}
             for r in 0..count{
                 let v=bits_q(u32::from_le_bytes(wire[r*4..r*4+4].try_into().unwrap()))?;
                 let mut reference=0i64;let mut absolute=0i64;
