@@ -53,6 +53,11 @@ pub(crate) fn initialize(info:&crate::boot::protocol::AetherBootInfo,mapper:&mut
 }
 
 
+#[derive(Clone,Copy)]
+pub(crate) struct Topology{pub enabled:u32,pub capable:u32,pub bsp:u32,pub ids:[u32;64],pub count:usize,pub ioapics:u32}
+struct Snapshot(core::cell::UnsafeCell<Topology>);unsafe impl Sync for Snapshot{}
+static TOPOLOGY:Snapshot=Snapshot(core::cell::UnsafeCell::new(Topology{enabled:0,capable:0,bsp:0,ids:[0;64],count:0,ioapics:0}));
+pub(crate) fn topology()->Topology{let _g=IrqGuard::new();unsafe{*TOPOLOGY.0.get()}}
 const LAPIC_WINDOW:u64=0x5300_0000;
 fn rdmsr(index:u32)->u64{
     let lo:u32;let hi:u32;
@@ -117,6 +122,12 @@ fn discover(info:&crate::boot::protocol::AetherBootInfo,mapper:&mut crate::memor
     }else if enabled>1{
         debug::write(b"AETHER AP BOOTSTRAP RESERVATION UNAVAILABLE\n");
     }
+    // Snapshot the validated firmware topology, not a fabricated count of
+    // running schedulers. Only the BSP and at most one compute AP are online.
+    let mut t=Topology{enabled:enabled as u32,capable:cpus.iter().filter(|r|r[2]&3==2).count()as u32,bsp,ids:[0;64],count:0,ioapics:io.len()as u32};
+    for r in cpus{if r[2]&1!=0{t.ids[t.count]=r[0];t.count+=1;}}
+    unsafe{*TOPOLOGY.0.get()=t;}
+    debug::write(b"AETHER CPU TOPOLOGY SNAPSHOT ONLINE\n");
     debug::write(b"AETHER IRQ ROUTING PIC PIT UNCHANGED\n");
     Ok(())
 }

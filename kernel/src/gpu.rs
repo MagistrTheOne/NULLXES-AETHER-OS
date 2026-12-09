@@ -1,5 +1,5 @@
 //! VirtIO 1.x GPU, modern PCI transport, kernel-owned 2D resource.
-//! One fixed, permanently reserved DMA backing store and synchronous controlq.
+//! One fixed DMA backing store; deferred scanout and synchronous compute share controlq.
 //! Optional VIRGL context transport and fixed renderer operations.
 //! No raw user submissions, IOMMU, or native physical GPU support.
 use core::{cell::UnsafeCell,ptr,sync::atomic::{fence,Ordering}};
@@ -403,6 +403,10 @@ pub(crate) fn poll_present(source:&[u32],w:usize,h:usize){
     if let Err(e)=g.poll_scanout(source,w,h,crate::timer::ticks()){
         g.quarantine();debug::write(b"AETHER GPU ASYNC PRESENT UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");
     }
+}
+pub(crate) fn present_pending()->bool{
+    let _g=IrqGuard::new();
+    (unsafe{&*GPU.0.get()}).as_ref().is_some_and(|g|g.online&&(g.present.len!=0||g.present.phase!=0))
 }
 pub(crate) fn present_stats()->Option<(usize,u8,u64,u64,u64,u64)>{
     let _g=IrqGuard::new();

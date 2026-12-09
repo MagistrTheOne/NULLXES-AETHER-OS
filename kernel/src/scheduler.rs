@@ -218,7 +218,7 @@ fn schedule(frame: *mut Frame, tick: bool) -> *mut Frame {
         // quantum boundary even if an application busy-polls its job.
         // Never submit a device command inside the timer interrupt.
         let next = if old != IDLE && (*core).tasks[IDLE].state == State::Ready
-            && crate::gpu::tensor_pending() {
+            && (crate::gpu::tensor_pending()||crate::gpu::present_pending()) {
             IDLE
         } else {
             (1..=MAX).map(|n| (old + n) % MAX)

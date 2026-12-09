@@ -5,10 +5,33 @@ use crate::{storage,debug,scheduler::IrqGuard};
 use core::cell::UnsafeCell;
 const SECTOR:usize=512;
 const MAX_CHAIN:u32=1024;
-const FILE_CHAIN:usize=4096;
-struct FileSeen(UnsafeCell<[u32;8192]>);
-unsafe impl Sync for FileSeen{}
-static FILE_SEEN:FileSeen=FileSeen(UnsafeCell::new([0;8192]));
+const FILE_CHAIN:usize=65536;
+const INDEX_WORK:usize=8192;
+// Immutable boot media: retain one validated prefix and a cycle-detection
+// hash table. A different file resets the cache. No allocation or user alias.
+struct Index{cluster:u32,size:u32,len:usize,chain:[u32;FILE_CHAIN],seen:[u32;FILE_CHAIN*2]}
+struct GlobalIndex(UnsafeCell<Index>);unsafe impl Sync for GlobalIndex{}
+static INDEX:GlobalIndex=GlobalIndex(UnsafeCell::new(Index{cluster:0,size:0,len:0,chain:[0;FILE_CHAIN],seen:[0;FILE_CHAIN*2]}));
+impl Index{
+    fn select(&mut self,file:File){
+        if self.cluster!=file.cluster||self.size!=file.size{
+            self.cluster=file.cluster;self.size=file.size;self.len=0;self.seen.fill(0);
+        }
+    }
+    fn extend(&mut self,v:Volume,n:usize)->Result<(),&'static str>{
+        if n>FILE_CHAIN||n.saturating_sub(self.len)>INDEX_WORK{return Err("FAT index window; read sequentially");}
+        while self.len<n{
+            let c=if self.len==0{self.cluster}else{v.next(self.chain[self.len-1])?.ok_or("FAT truncated chain")?};
+            if !v.valid(c){return Err("FAT file chain bounds");}
+            let mut i=(c.wrapping_mul(0x9e3779b1)as usize)&(self.seen.len()-1);
+            while self.seen[i]!=0{
+                if self.seen[i]==c{return Err("FAT cyclic chain");}
+                i=(i+1)&(self.seen.len()-1);
+            }
+            self.seen[i]=c;self.chain[self.len]=c;self.len+=1;
+        }Ok(())
+    }
+}
 const ESP:[u8;16]=[0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b];
 const BASIC:[u8;16]=[0xa2,0xa0,0xd0,0xeb,0xe5,0xb9,0x33,0x44,0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7];
 fn u16at(b:&[u8],o:usize)->u16{u16::from_le_bytes([b[o],b[o+1]])}
@@ -163,27 +186,17 @@ pub(crate) fn read_at(file:File,offset:usize,out:&mut[u8])->Result<usize,&'stati
     let v=volume()?;if file.dir{return Err("cannot read directory");}
     let count=out.len().min((file.size as usize).saturating_sub(offset));if count==0{return Ok(0);}
     let cb=v.spc as usize*512;let skip=offset/cb;
-    if skip>=FILE_CHAIN||offset.checked_add(count).is_none_or(|n|n.div_ceil(cb)>FILE_CHAIN){return Err("FAT read chain limit");}
-    let mut c=file.cluster;let visited=unsafe{&mut *FILE_SEEN.0.get()};visited.fill(0);let mut steps=0;
-    // Detect cycles with a bounded visited list. Limit work for hostile media.
+    let end=offset.checked_add(count).ok_or("FAT read overflow")?.div_ceil(cb);
+    if end>FILE_CHAIN{return Err("FAT read chain limit");}
+    let index=unsafe{&mut*INDEX.0.get()};index.select(file);index.extend(v,end)?;
     let mut done=0;let mut local=offset%cb;
-    loop{
-        if steps>=FILE_CHAIN||!v.valid(c){return Err("FAT file chain limit");}
-        let mut i=(c.wrapping_mul(0x9e3779b1)as usize)&(visited.len()-1);
-        while visited[i]!=0{
-            if visited[i]==c{return Err("FAT cyclic chain");}
-            i=(i+1)&(visited.len()-1);
-        }
-        visited[i]=c;steps+=1;
+    for &c in &index.chain[skip..end]{
         let start=v.sector(c)?;
-        if steps>skip{
-            while local<cb&&done<count{
-                let b=read(start+(local/512)as u64)?;
-                let o=local%512;let n=(512-o).min(count-done);
-                out[done..done+n].copy_from_slice(&b[o..o+n]);done+=n;local+=n;
-            }
-            if done==count{return Ok(done);}local=0;
+        while local<cb&&done<count{
+            let b=read(start+(local/512)as u64)?;let o=local%512;let n=(512-o).min(count-done);
+            out[done..done+n].copy_from_slice(&b[o..o+n]);done+=n;local+=n;
         }
-        c=v.next(c)?.ok_or("FAT truncated chain")?;
+        if done==count{return Ok(done);}local=0;
     }
+    Err("FAT short indexed read")
 }
