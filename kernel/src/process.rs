@@ -73,6 +73,7 @@ pub(crate) fn poll() -> Result<(), &'static str> {
         let kind = owned.kind;
         crate::shared::owner_exit(owned.pid)?;
         crate::gpu::release(id,owned.pid);
+        crate::io::release_ai_prompt(owned.pid);
         m.mapper.as_mut().ok_or("mapper absent")?.destroy_space(owned.space)?;
         scheduler::release_user_slot(id);
         match kind {
@@ -160,4 +161,14 @@ pub(crate) fn memory_call(id:usize,op:u64,a:[u64;6])->u64{
         Ok(v)=>{debug::write(if op==26{b"AETHER USER MMAP ONLINE\n"}else{b"AETHER USER MUNMAP ONLINE\n"});v}
         Err(e)=>e as u64,
     }
+}
+
+pub(crate) fn spawn_ai(prompt:&[u8],gpu:bool)->Result<u64,&'static str>{
+    let _g=scheduler::IrqGuard::new();
+    if prompt.is_empty()||prompt.len()>88{return Err("AI prompt length");}
+    let pid=spawn_disk(b"/disk/apps/KLAREN2.ELF")?;
+    if crate::io::stage_ai_prompt(pid,gpu,prompt).is_err(){
+        let _=terminate(pid);return Err("AI prompt staging failed");
+    }
+    Ok(pid)
 }
