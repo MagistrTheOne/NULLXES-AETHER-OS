@@ -6,12 +6,12 @@ const W:usize=160;const H:usize=96;const PIXELS:usize=W*H;const EVENTS:usize=16;
 #[derive(Clone,Copy)]
 struct Meta{pid:u64,w:usize,h:usize,shown:bool,last:u64,events:[[u32;4];EVENTS],head:usize,len:usize}
 impl Meta{const EMPTY:Self=Self{pid:0,w:0,h:0,shown:false,last:0,events:[[0;4];EVENTS],head:0,len:0};}
-struct State{meta:[Meta;scheduler::MAX],back:[[u32;PIXELS];scheduler::MAX],front:[[u32;PIXELS];scheduler::MAX],focus:usize}
+struct State{meta:[Meta;scheduler::MAX],back:[[u32;PIXELS];scheduler::MAX],front:[[u32;PIXELS];scheduler::MAX],focus:usize,revisions:[u64;scheduler::MAX]}
 struct Global(UnsafeCell<State>);unsafe impl Sync for Global{}
-static S:Global=Global(UnsafeCell::new(State{meta:[Meta::EMPTY;scheduler::MAX],back:[[0;PIXELS];scheduler::MAX],front:[[0;PIXELS];scheduler::MAX],focus:0}));
+static S:Global=Global(UnsafeCell::new(State{meta:[Meta::EMPTY;scheduler::MAX],back:[[0;PIXELS];scheduler::MAX],front:[[0;PIXELS];scheduler::MAX],focus:0,revisions:[0;scheduler::MAX]}));
 static GENERATION:AtomicU64=AtomicU64::new(0);
 fn state()->&'static mut State{assert!(crate::cpu::instructions::read_rflags()&0x200==0);unsafe{&mut *S.0.get()}}
-fn changed(){GENERATION.fetch_add(1,Ordering::Relaxed);}
+fn changed(s:&mut State,id:usize){if id!=0{s.revisions[id]=s.revisions[id].wrapping_add(1);}GENERATION.fetch_add(1,Ordering::Relaxed);}
 pub(crate) fn generation()->u64{GENERATION.load(Ordering::Relaxed)}
 fn key(id:usize)->usize{0x400+id}
 fn ok(v:u64)->Action{Action::Return(v)}
@@ -20,7 +20,7 @@ pub(crate) fn initialize(){debug::write(b"AETHER USER GUI IPC ONLINE\n");}
 pub(crate) fn release(id:usize){
     let s=state();if s.meta[id].pid==0{return;}
     s.meta[id]=Meta::EMPTY;s.back[id].fill(0);s.front[id].fill(0);
-    if s.focus==id{s.focus=0;}changed();
+    if s.focus==id{s.focus=0;}changed(s,id);
     debug::write(b"AETHER USER GUI SURFACE RECLAIMED\n");
 }
 pub(crate) fn dispatch(id:usize,op:u64,a:[u64;6])->Action{
@@ -49,7 +49,7 @@ pub(crate) fn dispatch(id:usize,op:u64,a:[u64;6])->Action{
             if m.shown&&now.wrapping_sub(m.last)<5{return err(-11);}
             s.front[id][..n].copy_from_slice(&s.back[id][..n]);
             if !m.shown{debug::write(b"AETHER USER GUI PRESENT ACCEPTED\n");}
-            m.shown=true;m.last=now;changed();ok(0)
+            m.shown=true;m.last=now;changed(s,id);ok(0)
         }
         23=>{
             // WAIT_EVENT(dst): [kind, code, local_x, local_y] as LE u32.
@@ -68,11 +68,22 @@ fn tile(d:Display,id:usize,m:Meta)->Rect{
     let k=id-1;Rect{x:left+(k%cols)as i32*180,y:70+(k/cols)as i32*126,w:m.w as i32+8,h:m.h as i32+25}
 }
 fn visible(d:Display,r:Rect)->bool{r.x>=0&&r.y>=48&&r.x+r.w<=d.width&&r.y+r.h<=d.height-80}
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) struct SurfaceStamp{pub rect:Option<(i32,i32,i32,i32)>,pub revision:u64}
+impl SurfaceStamp{pub const EMPTY:Self=Self{rect:None,revision:0};}
+pub(crate) fn surface_stamps(d:Display)->[SurfaceStamp;scheduler::MAX]{
+    let _g=IrqGuard::new();let s=state();let mut out=[SurfaceStamp::EMPTY;scheduler::MAX];
+    for id in 1..scheduler::MAX{
+        let m=s.meta[id];let r=tile(d,id,m);
+        if m.shown&&visible(d,r){out[id]=SurfaceStamp{rect:Some((r.x,r.y,r.w,r.h)),revision:s.revisions[id]};}
+    }
+    out
+}
 pub(crate) fn paint(d:Display,clip:Rect){
     let _guard=IrqGuard::new();let s=state();
     for id in 1..scheduler::MAX{
         let m=s.meta[id];if !m.shown{continue;}
-        let r=tile(d,id,m);if !visible(d,r){continue;}
+        let r=tile(d,id,m);let area=r.intersect(clip);if !visible(d,r)||area.w<=0||area.h<=0{continue;}
         d.fill(r,clip,if s.focus==id{0xd4af37}else{0x4c4c54});
         d.fill(Rect{x:r.x+1,y:r.y+1,w:r.w-2,h:r.h-2},clip,0x141418);
         d.text(r.x+5,r.y+5,b"USER APP",1,0xf5d78c,clip);
@@ -86,7 +97,7 @@ fn push(s:&mut State,id:usize,event:[u32;4]){
     scheduler::wake_all(key(id));
 }
 pub(crate) fn has_focus()->bool{let _g=IrqGuard::new();state().focus!=0}
-pub(crate) fn defocus(){let _g=IrqGuard::new();let s=state();if s.focus!=0{s.focus=0;changed();}}
+pub(crate) fn defocus(){let _g=IrqGuard::new();let s=state();if s.focus!=0{let old=s.focus;s.focus=0;changed(s,old);}}
 /// Hit test in the same ordering as paint. Only focused app receives keys.
 pub(crate) fn click(d:Display,x:i32,y:i32)->bool{
     let _g=IrqGuard::new();let s=state();
@@ -95,7 +106,7 @@ pub(crate) fn click(d:Display,x:i32,y:i32)->bool{
         let m=s.meta[id];if !m.shown{continue;}let r=tile(d,id,m);
         if visible(d,r)&&r.contains(x,y){hit=id;break;}
     }
-    if s.focus!=hit{s.focus=hit;changed();}
+    if s.focus!=hit{let old=s.focus;s.focus=hit;changed(s,old);changed(s,hit);}
     if hit==0{return false;}
     let r=tile(d,hit,s.meta[hit]);let m=s.meta[hit];
     let x=x-r.x-4;let y=y-r.y-21;
