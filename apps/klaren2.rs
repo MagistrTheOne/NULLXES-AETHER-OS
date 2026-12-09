@@ -307,13 +307,17 @@ fn run(f:&File,pid:usize)->R<()>{
     if nt+1>=s.ctx{return Err("BPE prompt exceeds context");}
     number(f,b"BPE prompt tokens ",nt)?;
     let mut d=Decoder::new(&model,gpu)?;
-    f.write(if gpu{b"GPU FP32 linear / CPU attention\n"}else if d.engine.avx{b"CPU AVX2 Q16.16\n"}else{b"CPU scalar Q16.16\n"})?;
+        let mode:&[u8]=if gpu{
+        if d.engine.avx{b"GPU DP4 / AVX2 attention\n"}else{b"GPU DP4 / scalar attention\n"}
+    }else if d.engine.avx{b"CPU AVX2 Q16.16\n"}else{b"CPU scalar Q16.16\n"};
+    f.write(mode)?;
     let mut next=d.next(BOS)?;
     for &t in &tokens[..nt]{next=d.next(t as usize)?;}
     f.write(b"Generated: ")?;
     let hex=b"0123456789abcdef";let mut generated=0;let mut bytes=0;
     while d.pos<s.ctx&&generated<16&&next!=EOS{
         let mut decoded=[0u8;64];let n=model.tok.decode(next,&mut decoded)?;
+        if bytes+n>160{break;}
         for &byte in &decoded[..n]{
             if (32..=126).contains(&byte)&&byte!=b'\\'{f.write(&[byte])?;}
             else{f.write(&[b'\\',b'x',hex[(byte>>4)as usize],hex[(byte&15)as usize]])?;}
