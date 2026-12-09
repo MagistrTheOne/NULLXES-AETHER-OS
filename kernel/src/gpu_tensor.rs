@@ -341,7 +341,8 @@ pub(crate) fn tensor_dispatch(slot:usize,op:u64,a:[u64;6])->u64{
             60|61=>{g.tensor_owned(slot,pid,a[0])?;g.tensor_batch_submit(slot,a[1],if op==60{F_BATCH_ADD}else{F_BATCH_DOT})}
             63=>{g.tensor_owned(slot,pid,a[0])?;g.resident_open(slot)}
             64=>{g.tensor_owned(slot,pid,a[0])?;g.resident_write(slot,a[1],a[2],a[3])}
-            65=>{g.tensor_owned(slot,pid,a[0])?;g.resident_submit(slot,a[1],a[2],a[3],a[4])}
+            65=>{g.tensor_owned(slot,pid,a[0])?;g.resident_submit(slot,a[1],a[2],a[3],a[4],1)}
+            67=>{g.tensor_owned(slot,pid,a[0])?;g.resident_submit(slot,a[1],a[2],a[3],a[4],a[5])}
             66=>{g.tensor_owned(slot,pid,a[0])?;g.attention_submit(slot,a[1],a[2],a[3])}
             59=>{
                 let b=g.tensor_owned(slot,pid,a[0])?;
