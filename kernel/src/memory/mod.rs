@@ -1,6 +1,6 @@
 //! STAGE 03.3: conservative early physical-frame accounting.
 //!
-//! Only UEFI ConventionalMemory (type 7) below 4 GiB is allocatable.
+//! Only UEFI ConventionalMemory (type 7) below 16 GiB is allocatable.
 //! Bootloader, kernel, page tables, stack, BootInfo, final memory map, ACPI,
 //! runtime firmware, MMIO, and unknown memory types are NOT reclaimed.
 //! Returned physical addresses must be mapped by a future VMM before use.
@@ -12,9 +12,10 @@ use core::{cell::UnsafeCell, ptr};
 use crate::{boot::protocol::AetherBootInfo, debug};
 
 const PAGE_SIZE: u64 = 4096;
-const MAX_PHYSICAL: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_PHYSICAL: u64 = 16 * 1024 * 1024 * 1024;
 const FRAME_COUNT: usize = (MAX_PHYSICAL / PAGE_SIZE) as usize;
 const BITMAP_WORDS: usize = FRAME_COUNT / 64;
+const DMA32_FRAMES:usize=4*1024*1024*1024u64 as usize / PAGE_SIZE as usize;
 const MAX_MAP_BYTES: usize = 256 * 1024;
 const MAX_DESCRIPTORS: usize = 16_384;
 const UEFI_CONVENTIONAL: u32 = 7;
@@ -211,7 +212,7 @@ pub(crate) unsafe fn initialize(info: &AetherBootInfo) -> Result<(), &'static st
     }
 
     if state.free == 0 {
-        return Err("no safe conventional frames below 4 GiB");
+        return Err("no safe conventional frames below 16 GiB");
     }
     state.initialized = true;
     debug::write(b"AETHER PROTECTED RANGES READY\n");
@@ -219,6 +220,7 @@ pub(crate) unsafe fn initialize(info: &AetherBootInfo) -> Result<(), &'static st
     number(b"AETHER PHYSICAL FRAMES FREE: ", state.free);
     number(b"AETHER PHYSICAL FRAMES RESERVED: ", FRAME_COUNT as u64 - state.managed);
     number(b"AETHER PHYSICAL FRAMES MANAGED: ", state.managed);
+    number(b"AETHER PMM HIGH FRAMES MANAGED: ",state.eligible[DMA32_FRAMES/64..].iter().map(|v|u64::from(v.count_ones())).sum());
     Ok(())
 }
 
@@ -232,22 +234,19 @@ pub(crate) fn allocate_frame() -> Option<u64> {
     if !state.initialized {
         return None;
     }
-    for offset in 0..FRAME_COUNT {
-        let frame = (state.next + offset) % FRAME_COUNT;
-        if frame == 0 || !state.eligible(frame) {
-            continue;
-        }
-        let slot = frame / 64;
-        let mask = 1u64 << (frame % 64);
-        if state.allocated[slot] & mask != 0 {
-            continue;
-        }
-        state.allocated[slot] |= mask;
-        state.free -= 1;
-        state.next = (frame + 1) % FRAME_COUNT;
-        return Some(frame as u64 * PAGE_SIZE);
-    }
-    None
+    if state.free==0{return None;}
+    // Scan bitmap words rather than every physical hole. Keep allocation
+    // addresses physical, never dereference an un-mapped high frame.
+    let start=state.next/64;
+    for offset in 0..BITMAP_WORDS{
+        let i=(start+offset)%BITMAP_WORDS;
+        let mut available=state.eligible[i]&!state.allocated[i];
+        if i==0{available&=!1;}
+        if available==0{continue;}
+        let bit=available.trailing_zeros()as usize;let frame=i*64+bit;
+        state.allocated[i]|=1u64<<bit;state.free-=1;
+        state.next=(frame+1)%FRAME_COUNT;return Some(frame as u64*PAGE_SIZE);
+    }None
 }
 
 /// Only frames allocated by allocate_frame() may be returned.
@@ -288,4 +287,13 @@ pub(crate) fn desktop_counts() -> Option<(u64,u64,u64)> {
     // The PMM lock excludes mutations until all three counters have been copied.
     let state = unsafe { &*PMM.0.get() };
     state.initialized.then_some((state.managed,state.free,FRAME_COUNT as u64-state.managed))
+}
+
+pub(crate) fn high_counts()->(u64,u64){
+    let _g=PMM_LOCK.lock();let s=unsafe{&*PMM.0.get()};
+    let mut total=0;let mut free=0;
+    for i in DMA32_FRAMES/64..BITMAP_WORDS{
+        total+=u64::from(s.eligible[i].count_ones());
+        free+=u64::from((s.eligible[i]&!s.allocated[i]).count_ones());
+    }(total,free)
 }

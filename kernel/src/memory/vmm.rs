@@ -14,10 +14,14 @@ const NX: u64 = 1 << 63;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 const DYNAMIC:u64=1<<9;
 const SHARED:u64=1<<10;
-const USER_PTS:usize=32;
+const FILE_MAP:u64=1<<11;
+// A single 1 GiB user PD; leaf PT pages allocated only as mappings need them.
+const USER_PTS:usize=512;
 const USER_PAGES:usize=USER_PTS*512;
 const BUFFER_FIRST:usize=512;
-const MAX_ANON:usize=8192;
+const MAX_ANON:usize=65536; // 256 MiB private resident quota
+const MAX_REQUEST:usize=8192; // at most 32 MiB eager zeroing per syscall
+const MAX_FILE_REQUEST:u64=64*1024;
 const MAX_SHARED:usize=1024;
 pub(crate) const USER_BYTES:u64=USER_PAGES as u64*PAGE;
 pub(crate) const HEAP_START: u64 = 0x4000_0000;
@@ -287,7 +291,7 @@ impl Mapper {
             if entry & (P | 4) == P | 4 { return Err("unexpected shared user branch"); }
         }
         let mut tables = [0; 3+USER_PTS];
-        for n in 0..tables.len() {
+        for n in 0..4 {
             match self.new_table() {
                 Ok(pa) => tables[n] = pa,
                 Err(e) => {
@@ -300,7 +304,7 @@ impl Mapper {
             ptr::copy_nonoverlapping(self.root as *const u64, tables[0] as *mut u64, 512);
             Self::write(tables[0], user_slot, tables[1] | P | RW | 4);
             Self::write(tables[1], slot(crate::user::USER_BASE, 30), tables[2] | P | RW | 4);
-            for i in 0..USER_PTS {Self::write(tables[2], slot(crate::user::USER_BASE, 21)+i, tables[3+i] | P | RW | 4);}
+            Self::write(tables[2],slot(crate::user::USER_BASE,21),tables[3]|P|RW|4);
         }
         Ok(AddressSpace { root: tables[0], tables, kernel_root: self.root })
     }
@@ -344,15 +348,17 @@ impl Mapper {
         space.require_kernel()?;
         if space.kernel_root != self.root { return Err("foreign address space"); }
         // Current CR3 is kernel root, so private translations are flushed.
-        for i in 0..USER_PAGES {
-            let entry=space.entry(i);
-            if entry&P!=0 {
-                space.set_entry(i,0);
-                let pa=entry&ADDR;
-                if entry&SHARED!=0{crate::shared::release_mapping(pa)?;}else{memory::free_frame(pa)?;}
+        for p in 0..USER_PTS {
+            if space.tables[3+p]==0{continue;}
+            for i in p*512..(p+1)*512{
+                let entry=space.entry(i);
+                if entry&P!=0{
+                    space.set_entry(i,0);let pa=entry&ADDR;
+                    if entry&SHARED!=0{crate::shared::release_mapping(pa)?;}else{memory::free_frame(pa)?;}
+                }
             }
         }
-        for &pa in space.tables.iter().rev() { self.release_table(pa); }
+        for &pa in space.tables.iter().rev(){if pa!=0{self.release_table(pa);}}
         Ok(())
     }
     pub(crate) fn arena_used(&self) -> usize { self.used.iter().filter(|&&v| v).count() }
@@ -365,30 +371,61 @@ impl AddressSpace{
     }
     fn entry(&self,i:usize)->u64{
         assert!(i<USER_PAGES);
-        unsafe{Mapper::read(self.tables[3+i/512],i%512)}
+        let pt=self.tables[3+i/512];if pt==0{0}else{unsafe{Mapper::read(pt,i%512)}}
     }
     fn set_entry(&self,i:usize,value:u64){
         assert!(i<USER_PAGES);
-        unsafe{Mapper::write(self.tables[3+i/512],i%512,value);}
+        let pt=self.tables[3+i/512];assert!(pt!=0);unsafe{Mapper::write(pt,i%512,value);}
     }
     fn va(i:usize)->u64{crate::user::USER_BASE+i as u64*PAGE}
     fn invalidate(i:usize){
         unsafe{asm!("invlpg [{}]",in(reg)Self::va(i),options(nostack,preserves_flags));}
     }
     fn count(&self,kind:u64)->usize{
-        (BUFFER_FIRST..USER_PAGES).filter(|&i|self.entry(i)&(P|kind)==P|kind).count()
+        let mut n=0;
+        for p in 1..USER_PTS{
+            let pt=self.tables[3+p];if pt==0{continue;}
+            for i in 0..512{let e=unsafe{Mapper::read(pt,i)};if e&P!=0&&e&kind!=0{n+=1;}}
+        }n
     }
     fn find_run(&self,n:usize)->Option<usize>{
         if n==0||n>USER_PAGES-BUFFER_FIRST{return None;}
         let mut run=0;
-        for i in BUFFER_FIRST..USER_PAGES{
-            if self.entry(i)&P==0{run+=1;if run==n{return Some(i+1-n);}}
-            else{run=0;}
+        for p in 1..USER_PTS{
+            if self.tables[3+p]==0{
+                if run+512>=n{return Some(p*512-run);}
+                run+=512;continue;
+            }
+            for i in p*512..(p+1)*512{
+                if self.entry(i)&P==0{run+=1;if run==n{return Some(i+1-n);}}
+                else{run=0;}
+            }
         }None
+    }
+    fn reclaim_empty(&mut self,mapper:&mut Mapper,first:usize,n:usize){
+        if n==0{return;}
+        for p in (first/512).max(1)..=(first+n-1)/512{
+            let pt=self.tables[3+p];if pt==0{continue;}
+            if (0..512).any(|i|unsafe{Mapper::read(pt,i)}&P!=0){continue;}
+            unsafe{Mapper::write(self.tables[2],slot(crate::user::USER_BASE,21)+p,0);}
+            Self::invalidate(p*512);
+            self.tables[3+p]=0;mapper.release_table(pt);
+        }
+    }
+    fn ensure_range(&mut self,mapper:&mut Mapper,first:usize,n:usize)->Result<(),i64>{
+        if !self.active()||mapper.root!=self.kernel_root{return Err(-13);}
+        if n==0||first<BUFFER_FIRST||first.checked_add(n).is_none_or(|v|v>USER_PAGES){return Err(-22);}
+        for p in first/512..=(first+n-1)/512{
+            if self.tables[3+p]!=0{continue;}
+            let pt=match mapper.new_table(){Ok(v)=>v,Err(_)=>{self.reclaim_empty(mapper,first,n);return Err(-12);}};
+            self.tables[3+p]=pt;
+            unsafe{Mapper::write(self.tables[2],slot(crate::user::USER_BASE,21)+p,pt|P|RW|4);}
+            Self::invalidate(p*512);
+        }Ok(())
     }
     /// Registry owns each frame; all aliases remain RW/NX. Preflight every
     /// mapping before installing any PTE. No frame is freed by detach itself.
-    pub(crate) fn attach_shared(&mut self,frames:&[u64],zero:bool)->Result<u64,i64>{
+    pub(crate) fn attach_shared(&mut self,mapper:&mut Mapper,frames:&[u64],zero:bool)->Result<u64,i64>{
         if !self.active(){return Err(-13);}
         let n=frames.len();
         if n==0||n>256||frames.iter().any(|&p|p==0||p&4095!=0||p&!ADDR!=0){return Err(-22);}
@@ -397,7 +434,7 @@ impl AddressSpace{
             let e=self.entry(i);
             if e&(P|SHARED)==P|SHARED&&frames.contains(&(e&ADDR)){return Err(-17);}
         }
-        let first=self.find_run(n).ok_or(-12i64)?;
+        let first=self.find_run(n).ok_or(-12i64)?;self.ensure_range(mapper,first,n)?;
         for (off,&pa) in frames.iter().enumerate(){
             let i=first+off;
             self.set_entry(i,pa|P|RW|4|NX|SHARED);Self::invalidate(i);
@@ -405,7 +442,7 @@ impl AddressSpace{
         }
         Ok(Self::va(first))
     }
-    pub(crate) fn detach_shared(&mut self,frames:&[u64])->Result<(),i64>{
+    pub(crate) fn detach_shared(&mut self,mapper:&mut Mapper,frames:&[u64])->Result<(),i64>{
         if !self.active(){return Err(-13);}
         if frames.is_empty()||frames.len()>256{return Err(-22);}
         let first=(BUFFER_FIRST..USER_PAGES).find(|&i|self.entry(i)&(ADDR|P|SHARED)==frames[0]|P|SHARED).ok_or(-9i64)?;
@@ -414,41 +451,65 @@ impl AddressSpace{
             if self.entry(first+off)&(ADDR|P|SHARED)!=pa|P|SHARED{return Err(-9);}
         }
         for i in first..first+frames.len(){self.set_entry(i,0);Self::invalidate(i);}
-        Ok(())
+        self.reclaim_empty(mapper,first,frames.len());Ok(())
     }
     /// Eager anonymous mappings, physically scattered but virtually contiguous.
     /// The low 2 MiB remains reserved for the existing ELF and stack ABI.
-    pub(crate) fn mmap(&mut self,bytes:u64)->Result<u64,i64>{
+    pub(crate) fn mmap(&mut self,mapper:&mut Mapper,bytes:u64)->Result<u64,i64>{
         if !self.active(){return Err(-13);}
-        if bytes==0||bytes>MAX_ANON as u64*PAGE{return Err(-22);}
+        if bytes==0||bytes>MAX_REQUEST as u64*PAGE{return Err(-22);}
         let n=bytes.div_ceil(PAGE)as usize;
-        if self.count(DYNAMIC)+n>MAX_ANON{return Err(-12);}
-        let first=self.find_run(n).ok_or(-12i64)?;
+        if self.count(DYNAMIC|FILE_MAP)+n>MAX_ANON{return Err(-12);}
+        let first=self.find_run(n).ok_or(-12i64)?;self.ensure_range(mapper,first,n)?;
         for i in first..first+n{
             let Some(pa)=memory::allocate_frame()else{
-                self.release_dynamic(first,i-first);
-                return Err(-12);
+                self.release_dynamic(first,i-first);self.reclaim_empty(mapper,first,n);return Err(-12);
             };
             self.set_entry(i,pa|P|RW|4|NX|DYNAMIC);Self::invalidate(i);
             unsafe{crate::usercopy::zero_raw(Self::va(i)as *mut u8,PAGE as usize);}
         }
         Ok(Self::va(first))
     }
+    /// Eager, private, read-only snapshot of a bounded file range. This is
+    /// not demand paging; no filesystem work occurs in a page fault handler.
+    pub(crate) fn map_file(&mut self,mapper:&mut Mapper,file:crate::diskfs::File,offset:u64,bytes:u64)->Result<u64,i64>{
+        if !self.active(){return Err(-13);}
+        if file.dir||bytes==0||bytes>MAX_FILE_REQUEST||offset.checked_add(bytes).is_none_or(|v|v>u64::from(file.size)){return Err(-22);}
+        let n=bytes.div_ceil(PAGE)as usize;
+        if self.count(DYNAMIC|FILE_MAP)+n>MAX_ANON{return Err(-12);}
+        let first=self.find_run(n).ok_or(-12i64)?;self.ensure_range(mapper,first,n)?;
+        let mut buf=[0u8;PAGE as usize];
+        for i in first..first+n{
+            let delta=(i-first)as u64*PAGE;let len=(bytes-delta).min(PAGE)as usize;
+            if !matches!(crate::diskfs::read_at(file,(offset+delta)as usize,&mut buf[..len]),Ok(got) if got==len){
+                self.release_dynamic(first,i-first);self.reclaim_empty(mapper,first,n);return Err(-5);
+            }
+            let Some(pa)=memory::allocate_frame()else{
+                self.release_dynamic(first,i-first);self.reclaim_empty(mapper,first,n);return Err(-12);
+            };
+            let va=Self::va(i);self.set_entry(i,pa|P|RW|4|NX|FILE_MAP);Self::invalidate(i);
+            unsafe{crate::usercopy::zero_raw(va as *mut u8,PAGE as usize);crate::usercopy::copy_raw(buf.as_ptr(),va as *mut u8,len);}
+            self.set_entry(i,pa|P|4|NX|FILE_MAP);Self::invalidate(i);
+        }
+        Ok(Self::va(first))
+    }
     fn release_dynamic(&mut self,first:usize,n:usize){
         for i in first..first+n{
-            let pa=self.entry(i)&ADDR;
+            let entry=self.entry(i);let pa=entry&ADDR;
+            if entry&FILE_MAP!=0{self.set_entry(i,entry|RW);Self::invalidate(i);}
             unsafe{crate::usercopy::zero_raw(Self::va(i)as *mut u8,PAGE as usize);}
             self.set_entry(i,0);Self::invalidate(i);
             memory::free_frame(pa).expect("dynamic frame ownership");
         }
     }
-    pub(crate) fn munmap(&mut self,va:u64,bytes:u64)->Result<u64,i64>{
+    pub(crate) fn munmap(&mut self,mapper:&mut Mapper,va:u64,bytes:u64)->Result<u64,i64>{
         if !self.active(){return Err(-13);}
-        if va&4095!=0||bytes==0||bytes>MAX_ANON as u64*PAGE||va<crate::user::USER_BASE{return Err(-22);}
+        if va&4095!=0||bytes==0||bytes>MAX_REQUEST as u64*PAGE||va<crate::user::USER_BASE{return Err(-22);}
         let first=((va-crate::user::USER_BASE)/PAGE)as usize;
         let n=bytes.div_ceil(PAGE)as usize;
         if first<BUFFER_FIRST||first.checked_add(n).is_none_or(|end|end>USER_PAGES)||
-            !(first..first+n).all(|i|self.entry(i)&(P|DYNAMIC|SHARED)==P|DYNAMIC){return Err(-22);}
-        self.release_dynamic(first,n);Ok(0)
+            !(first..first+n).all(|i|{let e=self.entry(i);e&P!=0&&e&SHARED==0&&e&(DYNAMIC|FILE_MAP)!=0}){return Err(-22);}
+        self.release_dynamic(first,n);self.reclaim_empty(mapper,first,n);Ok(0)
     }
+
 }

@@ -20,7 +20,8 @@ pub(crate) struct Pages {
 
 impl Pages {
     pub(crate) fn allocate(count: usize, kind: MemoryType) -> uefi::Result<Self> {
-        Self::allocate_with(count,kind,AllocateType::AnyPages)
+        // Permanent kernel/arena/DMA and loader scratch allocations remain DMA32.
+        Self::allocate_with(count,kind,AllocateType::MaxAddress(0xffff_ffff))
     }
     pub(crate) fn allocate_with(count:usize,kind:MemoryType,policy:AllocateType)->uefi::Result<Self>{
         let bytes = count.checked_mul(PAGE_BYTES).ok_or(Status::BAD_BUFFER_SIZE)?;

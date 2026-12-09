@@ -461,7 +461,7 @@ extern "sysv64" fn aether_runtime_trap(frame: *mut Frame, vector: u64, _error: u
                 } else { (*frame).rax = 0; }
             }
             15 => (*frame).rax = crate::xstate::features(),
-            26|27|36..=41 => (*frame).rax = process::memory_call(id,number,args),
+            26|27|36..=41|68 => (*frame).rax = process::memory_call(id,number,args),
             42..=51 => (*frame).rax = crate::gpu::dispatch(id,number,args),
             52..=67 => (*frame).rax = crate::gpu::tensor_dispatch(id,number,args),
             28..=31 => (*frame).rax = crate::net::socket_call(id,number,args),

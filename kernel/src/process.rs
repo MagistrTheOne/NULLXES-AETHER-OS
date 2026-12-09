@@ -155,10 +155,27 @@ pub(crate) fn memory_call(id:usize,op:u64,a:[u64;6])->u64{
     let m=unsafe{&mut *MANAGER.0.get()};
     let Some(p)=m.slots[id].as_mut()else{return (-13i64)as u64;};
     if p.kind!=3||p.pid!=scheduler::user_pid(id){return (-13i64)as u64;}
-    if (36..=41).contains(&op){return crate::shared::call(p.pid,&mut p.space,op,a).unwrap_or_else(|e|e as u64);}
-    let result=match op{26=>p.space.mmap(a[0]),27=>p.space.munmap(a[0],a[1]),_=>Err(-38)};
+    let Some(mapper)=m.mapper.as_mut()else{return (-19i64)as u64;};
+    if (36..=41).contains(&op){return crate::shared::call(p.pid,&mut p.space,mapper,op,a).unwrap_or_else(|e|e as u64);}
+    let result=match op{
+        26=>p.space.mmap(mapper,a[0]),
+        27=>p.space.munmap(mapper,a[0],a[1]),
+        68=>{
+            // map_file(path_ptr,path_len,offset,bytes); existing APP
+            // capability + the same read-only /disk/apps scope as open().
+            (||->Result<u64,i64>{
+                if a[1]==0||a[1]>128{return Err(-22);}
+                let mut path=[0u8;128];let n=a[1]as usize;
+                if !crate::usercopy::read(a[0],&mut path[..n]){return Err(-14);}
+                if !crate::security::file_path(id,&path[..n],0)||!path[..n].get(..11).is_some_and(|p|p.eq_ignore_ascii_case(b"/disk/apps/")){return Err(-13);}
+                let f=crate::diskfs::lookup(&path[..n]).map_err(|_|-2i64)?;
+                p.space.map_file(mapper,f,a[2],a[3])
+            })()
+        }
+        _=>Err(-38),
+    };
     match result{
-        Ok(v)=>{debug::write(if op==26{b"AETHER USER MMAP ONLINE\n"}else{b"AETHER USER MUNMAP ONLINE\n"});v}
+        Ok(v)=>{debug::write(match op{26=>b"AETHER USER MMAP ONLINE\n" as &[u8],68=>b"AETHER USER READONLY FILE MAP ONLINE\n",_=>b"AETHER USER MUNMAP ONLINE\n"});v}
         Err(e)=>e as u64,
     }
 }
