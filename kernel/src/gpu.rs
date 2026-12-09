@@ -283,8 +283,8 @@ pub(crate) fn initialize(mapper:&mut Mapper){
         Err(e)=>{debug::write(b"AETHER VIRTIO GPU UNAVAILABLE: ");debug::write(e.as_bytes());debug::write(b"\n");}
     }
 }
-/// Single trusted compositor owns source and backing. Scale nearest-neighbor
-/// into the bounded resource; only kernel-generated 2D commands are submitted.
+/// Single trusted compositor owns source and backing. Copy native-resolution
+/// dirty rows directly; nearest-neighbor is only a mismatched-size fallback.
 pub(crate) fn present(source:&[u32],w:usize,h:usize,dirty:Rect){
     if w==0||h==0||w.checked_mul(h)!=Some(source.len())||dirty.w<=0||dirty.h<=0{return;}
     let _guard=IrqGuard::new();
