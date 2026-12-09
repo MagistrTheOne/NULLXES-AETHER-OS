@@ -37,7 +37,7 @@ struct Scene{
     caret:usize,select_input:bool,selected_line:Option<usize>,scroll:usize,font:i32,
     history:[Line;HISTORY],history_len:usize,history_pos:usize,draft:Line,shell_cwd:[u8;64],shell_cwd_len:usize,
     clipboard:crate::clipboard::Clipboard,
-    last_refresh:u64,last_net:u64,free:u64,ticks:u64,
+    last_refresh:u64,last_net:u64,ticks:u64,
     file_rev:u64,term_rev:u64,term_layout:TermLayout,
     gui_stamps:[crate::gui::SurfaceStamp;crate::scheduler::MAX],stats:RenderStats,
 }
@@ -49,13 +49,13 @@ static SCENE:Global=Global(UnsafeCell::new(Scene{
     lines:[Line::EMPTY;SCROLLBACK],line_count:0,command:[0;CMD_CAP],command_len:0,
     caret:0,select_input:false,selected_line:None,scroll:0,font:2,
     history:[Line::EMPTY;HISTORY],history_len:0,history_pos:0,draft:Line::EMPTY,shell_cwd:[0;64],shell_cwd_len:0,
-    last_refresh:0,last_net:0,free:0,ticks:0,
+    last_refresh:0,last_net:0,ticks:0,
     file_rev:0,term_rev:0,term_layout:TermLayout::EMPTY,
     gui_stamps:[crate::gui::SurfaceStamp::EMPTY;crate::scheduler::MAX],stats:RenderStats::EMPTY,
     clipboard:crate::clipboard::Clipboard::new(),
 }));
 fn rect(x:i32,y:i32,w:i32,h:i32)->Rect{Rect{x,y,w,h}}
-fn cursor(s:&Scene)->Rect{rect(s.x,s.y,20,24)}
+fn cursor(s:&Scene)->Rect{rect(s.x,s.y,10,17)}
 fn nonempty(r:Rect)->bool{r.w>0&&r.h>0}
 fn overlaps(a:Rect,b:Rect)->bool{nonempty(a.intersect(b))}
 fn same_rect(a:Rect,b:Rect)->bool{(a.x,a.y,a.w,a.h)==(b.x,b.y,b.w,b.h)}
@@ -784,7 +784,7 @@ fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
     panel(d,r,clip,focused);let inner=clip.intersect(rect(r.x+8,r.y+4,r.w-16,r.h-12));if !nonempty(inner){return;}
     d.text(r.x+14,r.y+13,title(w.kind),2,if focused{LIGHT}else{TEXT},inner);
     for (b,label) in [(min_button(r),b"-" as &[u8]),(max_button(r),b"[]"),(close_button(r),b"x")]{
-        if overlaps(b,inner){button(d,b,inner,false);d.text(b.x+7,b.y+7,label,2,TEXT,inner);}
+        button(d,b,inner,false);d.text(b.x+7,b.y+7,label,2,TEXT,inner);
     }
     d.fill(rect(r.x+8,r.y+40,r.w-16,1),inner,0x3a3835);
     if !overlaps(rect(r.x,r.y+41,r.w,r.h-41),inner){return;}
@@ -794,15 +794,15 @@ fn draw_window(s:&Scene,d:Display,w:Window,clip:Rect,focused:bool){
         }
         4..=7=>desktop::draw(s,d,w,inner),
         1=>{
-            for i in 0..5{let b=mount_button(r,i);if !overlaps(b,inner){continue;}button(d,b,inner,s.mount==i);d.text(b.x+8,b.y+8,MOUNTS[i],2,if s.mount==i{LIGHT}else{TEXT},inner);}
+            for i in 0..5{let b=mount_button(r,i);button(d,b,inner,s.mount==i);d.text(b.x+8,b.y+8,MOUNTS[i],2,if s.mount==i{LIGHT}else{TEXT},inner);}
             d.text(r.x+22,r.y+88,b"NAME",1,MUTED,inner);
             if r.w>=464{d.text(r.x+r.w-150,r.y+88,b"TYPE",1,MUTED,inner);d.text(r.x+r.w-114,r.y+88,b"SIZE",1,MUTED,inner);d.text(r.x+r.w-63,r.y+88,b"MODIFIED",1,MUTED,inner);}
             if s.mount==0{
-                for i in 1..5{let b=file_row(r,i-1);if !overlaps(rect(b.x,b.y-2,b.w,b.h+4),inner){continue;}button(d,b,inner,false);icon(d,1,b.x+6,b.y-2,inner,GOLD);d.text(b.x+48,b.y+8,MOUNTS[i],2,TEXT,inner);}
+                for i in 1..5{let b=file_row(r,i-1);if !overlaps(rect(r.x+8,b.y-2,r.w-16,b.h+4),inner){continue;}button(d,b,inner,false);icon(d,1,b.x+6,b.y-2,inner,GOLD);d.text(b.x+48,b.y+8,MOUNTS[i],2,TEXT,inner);}
             }else{
                 let first=s.file_first.min(s.count.saturating_sub(shown_rows(r)));
                 for i in first..(first+shown_rows(r)).min(s.count){
-                    let b=file_row(r,i-first);if !overlaps(rect(b.x,b.y,b.w,b.h+2),inner){continue;}
+                    let b=file_row(r,i-first);if !overlaps(rect(r.x+8,b.y,r.w-16,b.h+2),inner){continue;}
                     let e=s.entries[i];button(d,b,inner,s.selected==i);
                     icon(d,if e.kind==4{1}else{4},b.x+4,b.y,inner,GOLD);d.text(b.x+42,b.y+8,&e.name[..e.len],2,TEXT,inner);
                     let mut l=Line::EMPTY;let _=write!(l,"{} B",e.size);
@@ -917,7 +917,7 @@ pub(crate) fn initialize(){
     s.desk.notify(b"Desktop initialized");
     s.clipboard.initialize();
     (s.wifi,s.wifi_len)=host_wifi();s.net=crate::net::status();refresh(s);
-    s.desk.telemetry=desktop::Telemetry::sample();s.ticks=crate::timer::ticks();s.free=s.desk.telemetry.memory.map_or(0,|(_,f,_)|f);
+    s.desk.telemetry=desktop::Telemetry::sample();s.ticks=crate::timer::ticks();
     s.gui_gen=crate::gui::generation();s.gui_stamps=crate::gui::surface_stamps(d);
     if s.wifi_len!=0{debug::write(b"AETHER HOST WIFI BOOT LABEL READY\n");}
     say(s,b"NULLXES AETHER / Native shell");say(s,b"Type help and press Enter.");say(s,b"Ctrl+C copy / Ctrl+V paste");say(s,b"Ctrl+Shift+C transcript / PgUp scroll");
@@ -941,7 +941,7 @@ pub(crate) fn poll(){
     if now.wrapping_sub(s.last_refresh)>=100{
         s.last_refresh=now;let old=s.desk.telemetry;let old_second=s.ticks/100;
         s.desk.telemetry=desktop::Telemetry::sample();s.ticks=now;
-        s.free=s.desk.telemetry.memory.map_or(0,|(_,f,_)|f);
+
         desktop::update(s);
         if s.mount!=0&&s.mount!=4&&s.windows.iter().any(|w|w.visible&&w.kind==1){refresh(s);}
         if old_second!=s.ticks/100||s.desk.telemetry.system_changed(old){damage.window(s,0);}
@@ -959,14 +959,14 @@ pub(crate) fn poll(){
                     else if k==0x1e{s.select_input=true;s.selected_line=None;s.caret=s.command_len;}
                     else if k==0x26{clear_output(s);}
                     else if k==0x2f{if let Some(v)=s.clipboard.paste(now){append_clip(s,v);}}
-                    
+
                 }
             }
             Event::Edit(k)=>{s.clipboard.cancel();
                 if let Some(i)=active(s).filter(|&i|s.windows[i].kind==1&&!s.net_open&&!crate::gui::has_focus()){
                     let rows=shown_rows(s.windows[i].r).max(1);
                     match k{0x49=>s.file_first=s.file_first.saturating_sub(rows),0x51=>s.file_first=(s.file_first+rows).min(s.count.saturating_sub(rows)),_=>{}}
-                    
+
                 }
                 if let Some(i)=terminal_focus(s){let r=s.windows[i].r;edit_key(s,r,k);}}
             Event::ShiftKey(k)=>{s.clipboard.cancel();if !s.net_open&&active(s).is_some_and(|i|s.windows[i].kind==6)&&!crate::gui::has_focus(){desktop::chat_key(s,k,true);continue;}if !crate::gui::input_key(k){if terminal_focus(s).is_some(){if let Some(c)=key_ascii(k,true){let _=insert_input(s,&[c]);}}}}
@@ -991,7 +991,7 @@ pub(crate) fn poll(){
                             }
                         }
                         else if let Some(c)=key_ascii(k,false){let _=insert_input(s,&[c]);}
-                        
+
                     }
                 }
             }
