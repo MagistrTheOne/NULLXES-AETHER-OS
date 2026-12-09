@@ -3,6 +3,9 @@
 //! synchronously through the existing fenced controlq. No AP or user VA DMA.
 use super::*;
 use crate::{scheduler,usercopy};
+#[path="gpu_resident.rs"]
+mod resident;
+pub(super) use resident::{weight_ptr,WEIGHT_BYTES};
 const SLOTS:usize=scheduler::MAX;
 const CAP:usize=16*PAGE;
 const IO_CHUNK:usize=PAGE;
@@ -37,9 +40,9 @@ impl Job{const EMPTY:Self=Self{handle:0,op:0,records:0,state:0,error:0,result:[0
 #[derive(Clone,Copy)]
 struct Buffer{handle:u64,pid:u64,bytes:usize,max_grid:u32,shaders:u8,usable:bool,job:Job}
 impl Buffer{const EMPTY:Self=Self{handle:0,pid:0,bytes:0,max_grid:0,shaders:0,usable:false,job:Job::EMPTY};}
-pub(super) struct Engine{pa:u64,buffers:[Buffer;SLOTS],cursor:usize,completed:u64}
+pub(super) struct Engine{pa:u64,weight_pa:u64,resident:[resident::Resident;SLOTS],buffers:[Buffer;SLOTS],cursor:usize,completed:u64}
 impl Engine{
-    pub(super) const fn new(pa:u64)->Self{Self{pa,buffers:[Buffer::EMPTY;SLOTS],cursor:0,completed:0}}
+    pub(super) const fn new(pa:u64,weight_pa:u64)->Self{Self{pa,weight_pa,resident:[resident::Resident::EMPTY;SLOTS],buffers:[Buffer::EMPTY;SLOTS],cursor:0,completed:0}}
 }
 fn res(slot:usize)->u32{0x2000+slot as u32}
 fn ctx(slot:usize)->u32{0x2000+slot as u32}
@@ -160,6 +163,7 @@ impl Gpu{
     }
     fn tensor_close(&mut self,slot:usize)->Result<u64,i64>{
         if self.tensor.buffers[slot].handle==0{return Err(-9);}
+        if self.resident_release(slot).is_err(){self.quarantine();self.tensor.resident[slot]=resident::Resident::EMPTY;self.tensor.buffers[slot]=Buffer::EMPTY;return Err(-5);}
         if self.online{
             let mut r=[0;8];put32(&mut r,0,res(slot));
             let closed=(||->Result<(),&'static str>{
@@ -202,7 +206,7 @@ impl Gpu{
     }
     fn tensor_send(&mut self,slot:usize,e:&Encoder)->Result<(),i64>{
         if e.len==0||e.len%4!=0{return Err(-22);}
-        let mut body=[0;488];put32(&mut body,0,e.len as u32);
+        let mut body=[0;2056];put32(&mut body,0,e.len as u32);
         body[8..8+e.len].copy_from_slice(&e.bytes[..e.len]);
         self.exchange(0x0207,ctx(slot),&body[..8+e.len],OK_NODATA,24).map_err(|_|-5i64)?;
         Ok(())
@@ -266,7 +270,7 @@ impl Gpu{
             if j.state!=QUEUED{continue;}
             self.tensor.cursor=(i+1)%SLOTS;
             self.tensor.buffers[i].job.state=RUNNING;
-            let result=if matches!(j.op,F_BATCH_ADD|F_BATCH_DOT){self.tensor_execute_batch(i,j.records,j.op)}else{self.tensor_execute(i,j.op)};
+            let result=if matches!(j.op,resident::Q8|resident::Q4){self.resident_execute(i,j.op)}else if matches!(j.op,F_BATCH_ADD|F_BATCH_DOT){self.tensor_execute_batch(i,j.records,j.op)}else{self.tensor_execute(i,j.op)};
             let b=&mut self.tensor.buffers[i];
             match result{
                 Ok((v,exact))=>{
@@ -335,6 +339,9 @@ pub(crate) fn tensor_dispatch(slot:usize,op:u64,a:[u64;6])->u64{
                 g.tensor.buffers[slot].job=Job::EMPTY;Ok(0)
             }
             60|61=>{g.tensor_owned(slot,pid,a[0])?;g.tensor_batch_submit(slot,a[1],if op==60{F_BATCH_ADD}else{F_BATCH_DOT})}
+            63=>{g.tensor_owned(slot,pid,a[0])?;g.resident_open(slot)}
+            64=>{g.tensor_owned(slot,pid,a[0])?;g.resident_write(slot,a[1],a[2],a[3])}
+            65=>{g.tensor_owned(slot,pid,a[0])?;g.resident_submit(slot,a[1],a[2],a[3],a[4])}
             59=>{
                 let b=g.tensor_owned(slot,pid,a[0])?;
                 if b.job.state==QUEUED||b.job.state==RUNNING{return Err(-16);}
