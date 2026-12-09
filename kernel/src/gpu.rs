@@ -6,7 +6,7 @@ use core::{cell::UnsafeCell,ptr,sync::atomic::{fence,Ordering}};
 use crate::{debug,graphics::Rect,memory::vmm::Mapper,pci::{self,Bar,Device},scheduler::IrqGuard};
 #[path="gpu_tensor.rs"]
 mod tensor;
-pub(crate) use tensor::{tensor_dispatch,tensor_poll,tensor_pending,shell_buffer,shell_submit,shell_job,shell_tensor_status,shell_cancel,shell_fp,shell_fp_integer,shell_batch};
+pub(crate) use tensor::{tensor_dispatch,tensor_poll,tensor_pending,shell_buffer,shell_submit,shell_job,shell_tensor_status,shell_cancel,shell_fp,shell_fp_integer,shell_batch,shell_dot_batch};
 
 const PAGE:usize=4096;
 const WIDTH:usize=800;
